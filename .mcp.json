@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "codex_usage_monitor": {
+      "command": "node",
+      "args": [
+        "./bin/mcp-entry.mjs"
+      ]
+    }
+  }
+}
