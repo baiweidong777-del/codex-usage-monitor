@@ -1,6 +1,6 @@
 {
   "name": "codex-usage-monitor",
-  "version": "1.3.4",
+  "version": "1.4.0",
   "description": "Local usage, speed (tok/s), TTFT, context window, and rate-limit monitor plugin for OpenAI Codex Desktop & CLI (zero external npm dependencies).",
   "type": "module",
   "bin": {

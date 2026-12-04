@@ -122,6 +122,7 @@ function createInitialState(filePath) {
     },
     rateLimits: null,
     rateLimitsUpdatedAtMs: 0,
+    rateLimitEvents: [],
 
     // Rolling context channel weights since last compaction
     baseSystemPromptTokens: 0,
@@ -572,9 +573,37 @@ function processLine(state, line, pricingCatalog) {
       }
       if (payload.rate_limits) {
         const rl = normalizeRateLimits(payload.rate_limits, tsMs);
-        if (rl && rl.updatedAtMs >= state.rateLimitsUpdatedAtMs) {
-          state.rateLimits = rl;
-          state.rateLimitsUpdatedAtMs = rl.updatedAtMs;
+        if (rl) {
+          if (rl.updatedAtMs >= state.rateLimitsUpdatedAtMs) {
+            state.rateLimits = rl;
+            state.rateLimitsUpdatedAtMs = rl.updatedAtMs;
+          }
+          const pUsed = rl.primary ? rl.primary.usedPercent : null;
+          const pReset = rl.primary ? rl.primary.resetsAt : 0;
+          const sUsed = rl.secondary ? rl.secondary.usedPercent : null;
+          const sReset = rl.secondary ? rl.secondary.resetsAt : 0;
+          const prevEv = state.rateLimitEvents.length
+            ? state.rateLimitEvents[state.rateLimitEvents.length - 1]
+            : null;
+          if (
+            !prevEv ||
+            prevEv.pUsed !== pUsed ||
+            prevEv.sUsed !== sUsed ||
+            Math.abs((prevEv.pReset || 0) - pReset) > 120 ||
+            Math.abs((prevEv.sReset || 0) - sReset) > 120
+          ) {
+            state.rateLimitEvents.push({
+              tsMs: rl.updatedAtMs,
+              pUsed,
+              pReset,
+              sUsed,
+              sReset,
+              model: state.currentModel || '',
+            });
+            if (state.rateLimitEvents.length > 600) {
+              state.rateLimitEvents.splice(0, state.rateLimitEvents.length - 600);
+            }
+          }
         }
       }
     }
@@ -808,6 +837,7 @@ export class RolloutParserCache {
       context: buildContextBreakdown(state, this.modelsCache),
       rateLimits: state.rateLimits,
       rateLimitsUpdatedAtMs: state.rateLimitsUpdatedAtMs,
+      rateLimitEvents: state.rateLimitEvents,
     };
   }
 }
@@ -837,6 +867,7 @@ export function parseRolloutContentForTest(jsonlText, pricingCatalog = null, mod
     avgTtftMs: ttftList.length ? Math.round(ttftList.reduce((a, b) => a + b, 0) / ttftList.length) : null,
     context: buildContextBreakdown(state, modelsCache),
     rateLimits: state.rateLimits,
+    rateLimitEvents: state.rateLimitEvents,
     totalUsage: state.totalUsage,
   };
 }

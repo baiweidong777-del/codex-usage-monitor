@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildAnalytics, buildCycleStats } from '../src/backend/analytics.mjs';
+import { buildAnalytics, buildCycleStats, buildQuotaRateEstimate } from '../src/backend/analytics.mjs';
 import { exportMarkdownReport, exportStepsCsv } from '../src/backend/exporter.mjs';
 import { PricingCatalog } from '../src/backend/pricing.mjs';
 
@@ -123,4 +123,58 @@ test('buildAnalytics aggregates models, projects, sessions, and trend buckets cl
   const csv = exportStepsCsv(fakeTelemetry);
   assert.ok(csv.startsWith('\uFEFF步骤,时间,代理'));
   assert.ok(csv.includes('gpt-6.1-sol'));
+});
+
+test('buildQuotaRateEstimate computes empirical per-model multipliers, full-pool USD & Tokens, and ignores out-of-order dips', () => {
+  const pricing = new PricingCatalog();
+  const baseMs = Date.parse('2026-12-04T10:00:00.000Z');
+  const pReset = Math.floor((baseMs + 5 * 3600 * 1000) / 1000);
+  const sReset = Math.floor((baseMs + 7 * 24 * 3600 * 1000) / 1000);
+
+  const sessions = [
+    {
+      id: 'sess-rate',
+      parsed: {
+        steps: [
+          // Model A (gpt-6.2-sol): 2 transitions, +1% per $0.10 / 400k tokens -> 10%/$ (1.0x), eqFull5h = $10 / 40M tokens
+          { timestampMs: baseMs + 10_000, model: 'gpt-6.2-sol', totalTokens: 400_000, costKnown: true, costUsd: 0.10 },
+          { timestampMs: baseMs + 120_000, model: 'gpt-6.2-sol', totalTokens: 400_000, costKnown: true, costUsd: 0.10 },
+          // Model B (gpt-6.1-sol): separated by >60s, 2 transitions, +2% per $0.10 / 400k tokens -> 20%/$ (2.0x), eqFull5h = $5 / 20M tokens
+          { timestampMs: baseMs + 300_000, model: 'gpt-6.1-sol', totalTokens: 400_000, costKnown: true, costUsd: 0.10 },
+          { timestampMs: baseMs + 420_000, model: 'gpt-6.1-sol', totalTokens: 400_000, costKnown: true, costUsd: 0.10 },
+        ],
+        rateLimitEvents: [
+          { tsMs: baseMs, pUsed: 10, pReset, sUsed: 20, sReset, model: 'gpt-6.2-sol' },
+          { tsMs: baseMs + 15_000, pUsed: 11, pReset, sUsed: 20, sReset, model: 'gpt-6.2-sol' },
+          // Out-of-order dip from concurrent thread (11 -> 10) must NOT reset anchor
+          { tsMs: baseMs + 20_000, pUsed: 10, pReset, sUsed: 20, sReset, model: 'gpt-6.2-sol' },
+          { tsMs: baseMs + 125_000, pUsed: 12, pReset, sUsed: 21, sReset, model: 'gpt-6.2-sol' },
+          { tsMs: baseMs + 250_000, pUsed: 12, pReset, sUsed: 21, sReset, model: 'gpt-6.1-sol' },
+          { tsMs: baseMs + 305_000, pUsed: 14, pReset, sUsed: 21, sReset, model: 'gpt-6.1-sol' },
+          { tsMs: baseMs + 425_000, pUsed: 16, pReset, sUsed: 22, sReset, model: 'gpt-6.1-sol' },
+        ],
+      },
+    },
+  ];
+
+  const rateLimits = {
+    primary: { usedPercent: 16, remainingPercent: 84, windowMinutes: 300, resetsAt: pReset },
+    secondary: { usedPercent: 22, remainingPercent: 78, windowMinutes: 10080, resetsAt: sReset },
+  };
+  const cyc = buildCycleStats(sessions, rateLimits, baseMs + 500_000);
+  assert.ok(cyc.primary5h.eqFullUsd > 0);
+  assert.ok(cyc.primary5h.eqFullTokens > 0);
+
+  const est = buildQuotaRateEstimate(sessions, rateLimits, cyc, { pricingCatalog: pricing });
+  assert.equal(est.source5h, 'empirical');
+  assert.equal(est.models.length, 2);
+  // Sorted by multiplier descending: gpt-6.1-sol (2.0x) before gpt-6.2-sol (1.0x)
+  assert.equal(est.models[0].modelId, 'gpt-6.1-sol');
+  assert.equal(est.models[0].multiplier, 2);
+  assert.equal(est.models[0].eqFull5hUsd, 5);
+  assert.equal(est.models[0].eqFull5hTokens, 20_000_000);
+  assert.equal(est.models[1].modelId, 'gpt-6.2-sol');
+  assert.equal(est.models[1].multiplier, 1);
+  assert.equal(est.models[1].eqFull5hUsd, 10);
+  assert.equal(est.models[1].eqFull5hTokens, 40_000_000);
 });

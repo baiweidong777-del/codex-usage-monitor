@@ -3,7 +3,7 @@
  */
 
 export const PLUGIN_ID = 'codex-usage-monitor';
-export const PLUGIN_VERSION = '1.3.4';
+export const PLUGIN_VERSION = '1.4.0';
 
 export const DEFAULT_HTTP_HOST = '127.0.0.1';
 export const DEFAULT_HTTP_PORT = 8789;

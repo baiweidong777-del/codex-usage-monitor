@@ -4,7 +4,7 @@
  */
 
 import { PLUGIN_VERSION } from '../shared/constants.mjs';
-import { buildAnalytics, buildCycleStats } from './analytics.mjs';
+import { buildAnalytics, buildCycleStats, buildQuotaRateEstimate } from './analytics.mjs';
 
 function pickActiveSession(sessions, { selectedSessionId = '', hostTitle = '', hostThreadId = '' } = {}) {
   const nonEmpty = sessions.filter((s) => s.parsed && s.parsed.stepCount > 0);
@@ -335,9 +335,14 @@ export function buildTelemetrySnapshot({
 
   const rawRateLimits = scanResult?.rateLimits || activeParsed?.rateLimits || null;
   const cycleStats = buildCycleStats(sessions, rawRateLimits, nowMs);
+  const rateEstimate = buildQuotaRateEstimate(sessions, rawRateLimits, cycleStats, {
+    pricingCatalog,
+    modelsCache,
+    modelNaming: settings.modelNaming,
+  });
   const rateLimits = rawRateLimits
-    ? { ...rawRateLimits, cycleStats }
-    : { limitId: 'codex', primary: null, secondary: null, credits: null, updatedAtMs: 0, cycleStats };
+    ? { ...rawRateLimits, cycleStats, rateEstimate }
+    : { limitId: 'codex', primary: null, secondary: null, credits: null, updatedAtMs: 0, cycleStats, rateEstimate };
 
   const recentSessions = sessions
     .filter((s) => !s.isSubagent)

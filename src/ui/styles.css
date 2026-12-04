@@ -830,25 +830,218 @@ body.cx-web-body {
 }
 
 /* Quota Pools Card (1:1 Match to Antigravity QuotaPoolsWidget) */
-.cx-quota-help {
+.cx-quota-card {
+  position: relative;
+}
+
+.cx-quota-help-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 15px;
-  height: 15px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  margin-left: -1px;
+  border: none;
   border-radius: var(--radius-pill);
-  border: 1.2px solid var(--text-muted);
+  background: transparent;
   color: var(--text-muted);
-  font-size: 10px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.cx-quota-help-btn:hover,
+.cx-quota-help-btn:focus-visible,
+.cx-quota-help-btn.is-open {
+  color: var(--accent-primary);
+  background: var(--accent-soft);
+  outline: none;
+}
+
+.cx-quota-rate-popover {
+  position: absolute;
+  top: 38px;
+  left: 10px;
+  width: min(364px, calc(100% - 20px));
+  z-index: 45;
+  display: none;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  background: var(--surface-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-popover);
+  color: var(--text-primary);
+}
+
+.cx-quota-rate-popover.is-open {
+  display: flex;
+}
+
+.cx-qr-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.cx-qr-title {
+  font-size: calc(12.5px * var(--ui-font-scale));
   font-weight: 600;
-  line-height: 1;
-  cursor: help;
+  color: var(--text-primary);
+  white-space: nowrap;
   flex-shrink: 0;
 }
 
-.cx-quota-help:hover {
-  border-color: var(--text-primary);
+.cx-qr-account {
+  font-size: calc(11px * var(--ui-font-scale));
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.cx-qr-body {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  max-height: min(300px, 52vh);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.cx-qr-pool-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cx-qr-pool-label {
+  font-size: calc(10.5px * var(--ui-font-scale));
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.cx-qr-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cx-qr-model-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cx-qr-model-row.is-fallback {
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-hairline);
+}
+
+.cx-qr-row-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cx-qr-model-left {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.cx-qr-model-name {
+  font-size: calc(12px * var(--ui-font-scale));
+  font-weight: 600;
   color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.cx-qr-model-name.is-muted {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.cx-qr-mult-badge {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: calc(11px * var(--ui-font-scale));
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cx-qr-mult-badge.is-high {
+  color: var(--metric-warn);
+}
+
+.cx-qr-meta {
+  font-family: var(--font-mono);
+  font-size: calc(10.5px * var(--ui-font-scale));
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cx-qr-eq-grid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: flex-start;
+  column-gap: 14px;
+  row-gap: 3px;
+}
+
+.cx-qr-eq-cell {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cx-qr-eq-k {
+  font-size: calc(11px * var(--ui-font-scale));
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.cx-qr-eq-v {
+  font-family: var(--font-mono);
+  font-size: calc(12px * var(--ui-font-scale));
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.cx-qr-eq-tok {
+  font-family: var(--font-mono);
+  font-size: calc(11px * var(--ui-font-scale));
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.cx-qr-empty {
+  font-size: calc(11.5px * var(--ui-font-scale));
+  line-height: 1.5;
+  color: var(--text-secondary);
 }
 
 .cx-quota-row {

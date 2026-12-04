@@ -284,6 +284,8 @@
     hoverOpen: false,
     runningHoverOpen: false,
     runningPinned: false,
+    ratePopOpen: false,
+    ratePopPinned: false,
     toastMsg: '',
     toastTimer: null,
     floatingPos: null,
@@ -296,6 +298,7 @@
 
   let hoverCloseTimer = null;
   let runningCloseTimer = null;
+  let ratePopCloseTimer = null;
   let disposed = false;
   let dockObserver = null;
   let themeObserver = null;
@@ -534,8 +537,9 @@
     const isRemainingMode = settings.quotaDisplayMode === 'remaining';
     const runningCount = Number(telemetry && telemetry.runningCount) || 0;
     const cyc = rl && rl.cycleStats;
+    const est = rl && rl.rateEstimate;
 
-    const renderMiniQ = (title, bucket, cycleData) => {
+    const renderMiniQ = (title, bucket, cycleData, eqUsdEst, eqTokEst) => {
       if (!bucket) return '';
       const used = Number(bucket.usedPercent) || 0;
       const rem = Number(bucket.remainingPercent) || Math.max(0, 100 - used);
@@ -551,10 +555,16 @@
       const inlineUsage = cycleData
         ? '· ' + fmtTokens(cycleData.totalTokens) + ' (' + fmtCost(cycleData.costUsd, settings) + ')'
         : '';
+      const fullUsd = eqUsdEst ?? (cycleData && cycleData.eqFullUsd);
+      const fullTok = eqTokEst ?? (cycleData && cycleData.eqFullTokens);
+      const miniTip = cycleData
+        ? title + '：' + fmtTokens(cycleData.totalTokens) + ' · ' + fmtCost(cycleData.costUsd, settings) +
+          (fullUsd > 0 ? ' · 满池约 ' + fmtCost(fullUsd, settings) + (fullTok > 0 ? ' (' + fmtTokens(fullTok) + ')' : '') : '')
+        : '';
       return (
         '<div class="cx-quota-row">' +
         '<div class="cx-quota-head">' +
-        '<span class="cx-quota-left"><span class="cx-quota-title">' + esc(title) + '</span>' +
+        '<span class="cx-quota-left" title="' + esc(miniTip) + '"><span class="cx-quota-title">' + esc(title) + '</span>' +
         (inlineUsage ? '<span class="cx-quota-inline-usage">' + esc(inlineUsage) + '</span>' : '') + '</span>' +
         '<span class="cx-quota-meta">' + esc(fmtCountdown(bucket.resetsAt)) + ' · ' + (isRemainingMode ? '剩余 ' : '已用 ') + '<b>' + pctStr + '</b></span>' +
         '</div>' +
@@ -568,8 +578,8 @@
 
     const quotaHtml = rl && (rl.primary || rl.secondary)
       ? '<div style="display:flex;flex-direction:column;gap:8px;padding-top:8px;border-top:1px solid var(--border-hairline)">' +
-        renderMiniQ('5h (Codex)', rl.primary, cyc && cyc.primary5h) +
-        renderMiniQ('周限 (Codex)', rl.secondary, cyc && cyc.weekly) +
+        renderMiniQ('5h (Codex)', rl.primary, cyc && cyc.primary5h, est && est.eqFull5hUsd, est && est.eqFull5hTokens) +
+        renderMiniQ('周限 (Codex)', rl.secondary, cyc && cyc.weekly, est && est.eqFullWeeklyUsd, est && est.eqFullWeeklyTokens) +
         '<div class="cx-quota-legend">' +
         '<span class="cx-q-legend-items">' +
         '<span class="cx-q-legend-item"><span class="cx-q-legend-dash"></span>' + (isRemainingMode ? '剩余' : '实占') + '</span>' +
@@ -769,29 +779,167 @@
         )).join('')
       : '<div class="cx-empty" style="padding:8px 0">暂无上下文明细</div>';
 
-    // Quota Pools Card (1:1 Aligned with Antigravity `可用额度`)
+    // Quota Pools Card (1:1 Aligned with Antigravity `可用额度` + clickable `?` 实测倍率预估浮窗)
     const isRemainingMode = settings.quotaDisplayMode === 'remaining';
     const runningCount = Number(telemetry && telemetry.runningCount) || 0;
     const cyc = rl && rl.cycleStats;
+    const est = rl && rl.rateEstimate;
     const planLabel = (rl && rl.planType) ? String(rl.planType) : 'OpenAI Codex';
 
-    // Build (?) tooltip with equivalent full-pool value reference
-    const tipParts = ['配额周期消耗与等效满池参考：'];
-    if (rl && rl.primary && cyc && cyc.primary5h) {
-      const pEq = rl.primary.usedPercent > 0 ? cyc.primary5h.costUsd / (rl.primary.usedPercent / 100) : null;
-      tipParts.push('5h 周期：' + fmtTokens(cyc.primary5h.totalTokens) + ' · ' + fmtCost(cyc.primary5h.costUsd, settings) + ' (' + cyc.primary5h.steps + ' 步)' + (pEq ? ' · 满池约 ' + fmtCost(pEq, settings) : ''));
+    const fmtRateEqVal = (usd) => {
+      const n = Number(usd);
+      if (!Number.isFinite(n) || n <= 0) return '--';
+      const isCny = settings && settings.currency === 'CNY';
+      const fx = Number(settings && settings.fxUsdToCny) || 7.25;
+      const v = isCny ? n * fx : n;
+      const sym = isCny ? '¥' : '$';
+      return v >= 10 ? sym + Math.round(v) : sym + Number(v.toFixed(1));
+    };
+
+    const fmtRatePerUsd = (r) => {
+      const n = Number(r);
+      if (!Number.isFinite(n) || n <= 0) return '--';
+      return String(Number(n.toFixed(2)));
+    };
+
+    const buildRateRowHtml = ({
+      name,
+      isMutedName = false,
+      isFallback = false,
+      multiplier = null,
+      rate5hPctPerUsd = null,
+      rateWeeklyPctPerUsd = null,
+      eqFull5hUsd = null,
+      eqFullWeeklyUsd = null,
+      eqFull5hTokens = null,
+      eqFullWeeklyTokens = null,
+      samples = 0,
+      isPreliminary = false,
+    }) => {
+      const multNum = Number(multiplier);
+      const multHtml = Number.isFinite(multNum) && multNum > 0
+        ? '<span class="cx-qr-mult-badge' + (multNum >= 1.5 ? ' is-high' : '') + '">' + Number(multNum.toFixed(1)) + 'x</span>'
+        : '';
+      const has5hRate = rate5hPctPerUsd != null && Number(rate5hPctPerUsd) > 0;
+      const primaryRate = has5hRate ? rate5hPctPerUsd : rateWeeklyPctPerUsd;
+      const subParts = [];
+      if (primaryRate != null && Number(primaryRate) > 0) {
+        subParts.push((has5hRate ? '5h ' : '周限 ') + fmtRatePerUsd(primaryRate) + '%/$');
+      }
+      if (isPreliminary) {
+        subParts.push('周期初估');
+      } else if (Number(samples) > 0) {
+        subParts.push(Number(samples) + ' 样本');
+      }
+
+      const eqCells = [];
+      if (eqFull5hUsd != null && Number(eqFull5hUsd) > 0) {
+        eqCells.push(
+          '<div class="cx-qr-eq-cell">' +
+          '<span class="cx-qr-eq-k">5h</span>' +
+          '<span class="cx-qr-eq-v">≈ ' + esc(fmtRateEqVal(eqFull5hUsd)) + '</span>' +
+          (Number(eqFull5hTokens) > 0 ? '<span class="cx-qr-eq-tok">· ' + esc(fmtTokens(eqFull5hTokens)) + '</span>' : '') +
+          '</div>'
+        );
+      }
+      if (eqFullWeeklyUsd != null && Number(eqFullWeeklyUsd) > 0) {
+        eqCells.push(
+          '<div class="cx-qr-eq-cell">' +
+          '<span class="cx-qr-eq-k">周限</span>' +
+          '<span class="cx-qr-eq-v">≈ ' + esc(fmtRateEqVal(eqFullWeeklyUsd)) + '</span>' +
+          (Number(eqFullWeeklyTokens) > 0 ? '<span class="cx-qr-eq-tok">· ' + esc(fmtTokens(eqFullWeeklyTokens)) + '</span>' : '') +
+          '</div>'
+        );
+      }
+
+      return (
+        '<div class="cx-qr-model-row' + (isFallback ? ' is-fallback' : '') + '">' +
+        '<div class="cx-qr-row-top">' +
+        '<div class="cx-qr-model-left">' +
+        '<span class="cx-qr-model-name' + (isMutedName ? ' is-muted' : '') + '">' + esc(name) + '</span>' +
+        multHtml +
+        '</div>' +
+        (subParts.length ? '<span class="cx-qr-meta">' + esc(subParts.join(' · ')) + '</span>' : '') +
+        '</div>' +
+        (eqCells.length ? '<div class="cx-qr-eq-grid">' + eqCells.join('') + '</div>' : '') +
+        '</div>'
+      );
+    };
+
+    let ratePopContentHtml = '<div class="cx-qr-empty">暂未采集到足够的单模型干净样本（5h / 周限有额度变化且满 2 次无抖动扣费后自动生成）。</div>';
+    if (est && typeof est === 'object') {
+      const models = Array.isArray(est.models) ? est.models : [];
+      const hasPoolFallback =
+        (est.eqFull5hUsd != null && Number(est.eqFull5hUsd) > 0) ||
+        (est.eqFullWeeklyUsd != null && Number(est.eqFullWeeklyUsd) > 0);
+      const anyModelHasWeekly = models.some((m) => m && m.eqFullWeeklyUsd != null);
+      const rows = [];
+      if (models.length > 0) {
+        for (const m of models) {
+          rows.push(buildRateRowHtml({
+            name: m.model,
+            multiplier: m.multiplier,
+            rate5hPctPerUsd: m.rate5hPctPerUsd,
+            rateWeeklyPctPerUsd: m.rateWeeklyPctPerUsd,
+            eqFull5hUsd: m.eqFull5hUsd,
+            eqFullWeeklyUsd: m.eqFullWeeklyUsd,
+            eqFull5hTokens: m.eqFull5hTokens,
+            eqFullWeeklyTokens: m.eqFullWeeklyTokens,
+            samples: m.samples,
+          }));
+        }
+        if (!anyModelHasWeekly && est.eqFullWeeklyUsd != null) {
+          rows.push(buildRateRowHtml({
+            name: '池综合均值',
+            isMutedName: true,
+            isFallback: true,
+            rateWeeklyPctPerUsd: est.rateWeeklyPctPerUsd,
+            eqFullWeeklyUsd: est.eqFullWeeklyUsd,
+            eqFullWeeklyTokens: est.eqFullWeeklyTokens,
+            samples: Number(est.samplesWeekly) || 0,
+            isPreliminary: Boolean(est.isPreliminaryWeekly),
+          }));
+        }
+      } else if (hasPoolFallback) {
+        const primaryIs5h = est.rate5hPctPerUsd != null;
+        rows.push(buildRateRowHtml({
+          name: '池综合均值',
+          isMutedName: true,
+          isFallback: false,
+          rate5hPctPerUsd: est.rate5hPctPerUsd,
+          rateWeeklyPctPerUsd: est.rateWeeklyPctPerUsd,
+          eqFull5hUsd: est.eqFull5hUsd,
+          eqFullWeeklyUsd: est.eqFullWeeklyUsd,
+          eqFull5hTokens: est.eqFull5hTokens,
+          eqFullWeeklyTokens: est.eqFullWeeklyTokens,
+          samples: Math.max(Number(est.samples5h) || 0, Number(est.samplesWeekly) || 0),
+          isPreliminary: primaryIs5h ? Boolean(est.isPreliminary5h) : Boolean(est.isPreliminaryWeekly),
+        }));
+      }
+      if (rows.length > 0) {
+        ratePopContentHtml =
+          '<div class="cx-qr-pool-group">' +
+          '<div class="cx-qr-pool-label">Codex 配额池</div>' +
+          '<div class="cx-qr-model-list">' + rows.join('') + '</div>' +
+          '</div>';
+      }
     }
-    if (rl && rl.secondary && cyc && cyc.weekly) {
-      const wEq = rl.secondary.usedPercent > 0 ? cyc.weekly.costUsd / (rl.secondary.usedPercent / 100) : null;
-      tipParts.push('本周周期：' + fmtTokens(cyc.weekly.totalTokens) + ' · ' + fmtCost(cyc.weekly.costUsd, settings) + ' (' + cyc.weekly.steps + ' 步)' + (wEq ? ' · 满池约 ' + fmtCost(wEq, settings) : ''));
-    }
-    const quotaHelpTip = tipParts.join('&#10;');
+
+    const ratePopoverHtml =
+      '<div class="cx-quota-rate-popover' + (state.ratePopOpen ? ' is-open' : '') + '" data-rate-popover role="dialog" aria-label="实测倍率预估">' +
+      '<div class="cx-qr-head">' +
+      '<span class="cx-qr-title">实测倍率预估</span>' +
+      '<span class="cx-qr-account" title="' + esc(planLabel) + '">' + esc(planLabel) + '</span>' +
+      '</div>' +
+      '<div class="cx-qr-body">' + ratePopContentHtml + '</div>' +
+      '</div>';
 
     const pulseIconSvg = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="1 8 4 8 6 3 10 13 12 8 15 8"/></svg>';
+    const helpCircleSvg = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
 
     let quotaBody = '<div class="cx-empty" style="padding:8px 0">暂未捕获到 Codex 配额数据，发送一次消息后自动同步</div>';
     if (rl && (rl.primary || rl.secondary)) {
-      const renderQuotaPool = (title, bucket, cycleData) => {
+      const renderQuotaPool = (title, bucket, cycleData, eqUsdEst, eqTokEst) => {
         if (!bucket) return '';
         const used = Number(bucket.usedPercent) || 0;
         const rem = Number(bucket.remainingPercent) || Math.max(0, 100 - used);
@@ -807,12 +955,20 @@
         const inlineUsage = cycleData
           ? '· ' + fmtTokens(cycleData.totalTokens) + ' (' + fmtCost(cycleData.costUsd, settings) + ')'
           : '';
+        const fullRefUsd = eqUsdEst ?? (cycleData && cycleData.eqFullUsd);
+        const fullRefTok = eqTokEst ?? (cycleData && cycleData.eqFullTokens);
+        const fullCapStr = fullRefUsd > 0
+          ? ' · 满池约 ' + fmtRateEqVal(fullRefUsd) + (fullRefTok > 0 ? ' (' + fmtTokens(fullRefTok) + ')' : '')
+          : '';
+        const usageTip = cycleData
+          ? title + ' 周期累计：' + fmtTokens(cycleData.totalTokens) + ' Tokens · ' + fmtCost(cycleData.costUsd, settings) + ' (' + cycleData.steps + ' 步)' + fullCapStr
+          : '';
         const clk = fmtResetClock(bucket.resetsAt);
         const metaStr = fmtCountdown(bucket.resetsAt) + ' · ' + (isRemainingMode ? '剩余 ' : '已用 ') + pctStr;
         return (
           '<div class="cx-quota-row">' +
           '<div class="cx-quota-head">' +
-          '<span class="cx-quota-left"><span class="cx-quota-title">' + esc(title) + '</span>' +
+          '<span class="cx-quota-left" title="' + esc(usageTip) + '"><span class="cx-quota-title">' + esc(title) + '</span>' +
           (inlineUsage ? '<span class="cx-quota-inline-usage">' + esc(inlineUsage) + '</span>' : '') + '</span>' +
           '<span class="cx-quota-meta" title="' + (clk ? '重置时刻 ' + esc(clk) : '') + '">' + esc(metaStr) + '</span>' +
           '</div>' +
@@ -826,8 +982,8 @@
 
       const resetHint = rl.primary && rl.primary.resetsAt ? '5h 重置 ' + fmtResetClock(rl.primary.resetsAt) : '';
       quotaBody =
-        renderQuotaPool('5h (Codex)', rl.primary, cyc && cyc.primary5h) +
-        renderQuotaPool('周限 (Codex)', rl.secondary, cyc && cyc.weekly) +
+        renderQuotaPool('5h (Codex)', rl.primary, cyc && cyc.primary5h, est && est.eqFull5hUsd, est && est.eqFull5hTokens) +
+        renderQuotaPool('周限 (Codex)', rl.secondary, cyc && cyc.weekly, est && est.eqFullWeeklyUsd, est && est.eqFullWeeklyTokens) +
         '<div class="cx-quota-legend">' +
         '<span class="cx-q-legend-items">' +
         '<span class="cx-q-legend-item"><span class="cx-q-legend-dash"></span>' + (isRemainingMode ? '剩余' : '实占') + '</span>' +
@@ -858,9 +1014,11 @@
       '<div class="cx-stack-bar">' + stackSegments + '</div>' +
       '<div class="cx-legend-grid">' + legendRows + '</div>' +
       '</div>' +
-      '<div class="cx-card">' +
+      '<div class="cx-card cx-quota-card">' +
       '<div class="cx-card-head">' +
-      '<span class="cx-card-title">' + pulseIconSvg + '<span>可用额度</span><span class="cx-quota-help" title="' + esc(quotaHelpTip).replace(/&amp;#10;/g, '&#10;') + '">?</span></span>' +
+      '<span class="cx-card-title">' + pulseIconSvg + '<span>可用额度</span>' +
+      '<button type="button" class="cx-quota-help-btn' + (state.ratePopOpen ? ' is-open' : '') + '" data-act="toggle-rate-pop" aria-label="查看实测倍率预估" aria-haspopup="true" aria-expanded="' + (state.ratePopOpen ? 'true' : 'false') + '">' + helpCircleSvg + '</button>' +
+      '</span>' +
       '<div class="cx-row">' +
       '<span class="cx-card-sub">' + esc(planLabel) + '</span>' +
       '<div class="cx-seg-bar">' +
@@ -869,6 +1027,7 @@
       '</div>' +
       '</div>' +
       '</div>' +
+      ratePopoverHtml +
       quotaBody +
       '</div>' +
       '<div class="cx-card">' +
@@ -1541,20 +1700,92 @@
   }
 
   // ==================== Event Delegation ====================
+  function syncRatePopDom(rootEl) {
+    const scope = rootEl || (isCdpMode ? portalShadow : webRoot);
+    if (!scope) return;
+    const pop = scope.querySelector('[data-rate-popover]');
+    const btn = scope.querySelector('[data-act="toggle-rate-pop"]');
+    if (pop) pop.classList.toggle('is-open', Boolean(state.ratePopOpen));
+    if (btn) {
+      btn.classList.toggle('is-open', Boolean(state.ratePopOpen));
+      btn.setAttribute('aria-expanded', state.ratePopOpen ? 'true' : 'false');
+    }
+  }
+
   function bindInteractiveEvents(rootEl) {
+    const cancelRatePopClose = () => {
+      if (ratePopCloseTimer) {
+        clearTimeout(ratePopCloseTimer);
+        ratePopCloseTimer = null;
+      }
+    };
+
+    const scheduleRatePopClose = () => {
+      cancelRatePopClose();
+      ratePopCloseTimer = setTimeout(() => {
+        ratePopCloseTimer = null;
+        if (!state.ratePopPinned && state.ratePopOpen) {
+          state.ratePopOpen = false;
+          syncRatePopDom(rootEl);
+        }
+      }, 150);
+    };
+
+    rootEl.addEventListener('pointerover', (e) => {
+      const target = e.target && e.target.closest ? e.target : null;
+      if (!target) return;
+      if (target.closest('[data-act="toggle-rate-pop"]') || target.closest('[data-rate-popover]')) {
+        cancelRatePopClose();
+        if (!state.ratePopOpen) {
+          state.ratePopOpen = true;
+          syncRatePopDom(rootEl);
+        }
+      }
+    });
+
+    rootEl.addEventListener('pointerout', (e) => {
+      if (e.target && !e.target.isConnected) return;
+      const fromBtn = e.target && e.target.closest && e.target.closest('[data-act="toggle-rate-pop"]');
+      const fromPop = e.target && e.target.closest && e.target.closest('[data-rate-popover]');
+      if (!fromBtn && !fromPop) return;
+      const toBtn = e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest('[data-act="toggle-rate-pop"]');
+      const toPop = e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest('[data-rate-popover]');
+      if (!toBtn && !toPop && !state.ratePopPinned) {
+        scheduleRatePopClose();
+      }
+    });
+
     rootEl.addEventListener('click', async (e) => {
       const target = e.target && e.target.closest ? e.target : null;
       if (!target) return;
 
+      // Close pinned `?` rate popover if user clicks outside it inside the panel
+      if (state.ratePopOpen && !target.closest('[data-act="toggle-rate-pop"]') && !target.closest('[data-rate-popover]')) {
+        cancelRatePopClose();
+        state.ratePopOpen = false;
+        state.ratePopPinned = false;
+        syncRatePopDom(rootEl);
+      }
+
       const actEl = target.closest('[data-act]');
       if (actEl) {
         const act = actEl.getAttribute('data-act');
+        if (act === 'toggle-rate-pop') {
+          e.stopPropagation();
+          cancelRatePopClose();
+          const next = !(state.ratePopOpen && state.ratePopPinned);
+          state.ratePopOpen = next;
+          state.ratePopPinned = next;
+          syncRatePopDom(rootEl);
+          return;
+        }
         if (act === 'toggle-panel') {
           if (state.suppressNextClick) { state.suppressNextClick = false; return; }
           state.panelOpen = !state.panelOpen;
           state.hoverOpen = false;
           state.runningHoverOpen = false;
           state.runningPinned = false;
+          if (!state.panelOpen) { state.ratePopOpen = false; state.ratePopPinned = false; }
           renderAll(true);
           return;
         }
@@ -1562,13 +1793,15 @@
           state.runningPinned = !state.runningPinned;
           state.runningHoverOpen = false;
           state.hoverOpen = false;
-          if (state.runningPinned) state.panelOpen = false;
+          if (state.runningPinned) { state.panelOpen = false; state.ratePopOpen = false; state.ratePopPinned = false; }
           renderAll(true);
           return;
         }
         if (act === 'close-panel') {
           state.panelOpen = false;
           state.runningPinned = false;
+          state.ratePopOpen = false;
+          state.ratePopPinned = false;
           renderPortal();
           renderCapsule(true);
           return;
@@ -1586,6 +1819,8 @@
       const tabEl = target.closest('[data-tab]');
       if (tabEl) {
         state.activeTab = tabEl.getAttribute('data-tab');
+        state.ratePopOpen = false;
+        state.ratePopPinned = false;
         renderPanelContent(true);
         if (isCdpMode && state.panelOpen) renderPortal();
         return;
@@ -1989,32 +2224,53 @@
 
   // ==================== Global Listeners ====================
   function onDocPointerDown(e) {
-    if (!state.panelOpen && !state.runningPinned) return;
+    if (!state.panelOpen && !state.runningPinned && !state.ratePopOpen) return;
     const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
-    if (path.includes(capsuleHost) || path.includes(portalHost)) return;
+    if (isCdpMode && (path.includes(capsuleHost) || path.includes(portalHost))) return;
+    if (!isCdpMode && webRoot) {
+      const clickedInsideRatePop = path.some(
+        (n) => n && n.matches && (n.matches('[data-rate-popover]') || n.matches('[data-act="toggle-rate-pop"]'))
+      );
+      if (!clickedInsideRatePop && state.ratePopOpen) {
+        state.ratePopOpen = false;
+        state.ratePopPinned = false;
+        syncRatePopDom(webRoot);
+      }
+      return;
+    }
     state.panelOpen = false;
     state.runningPinned = false;
     state.runningHoverOpen = false;
+    state.ratePopOpen = false;
+    state.ratePopPinned = false;
     renderPortal();
     renderCapsule(true);
   }
 
   function onDocKeyDown(e) {
-    if (!state.panelOpen && isCdpMode) return;
+    if (!state.panelOpen && !state.ratePopOpen && isCdpMode) return;
     const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
     const t0 = path[0] || e.target;
     if (t0 && (t0.tagName === 'INPUT' || t0.tagName === 'TEXTAREA' || t0.tagName === 'SELECT')) return;
-    if (e.key === 'Escape' && isCdpMode) {
-      state.panelOpen = false;
-      state.runningPinned = false;
-      state.runningHoverOpen = false;
-      state.hoverOpen = false;
-      renderPortal();
-      renderCapsule(true);
-    } else if (e.key === '1') { state.activeTab = 'overview'; renderPanelContent(true); if (isCdpMode) renderPortal(); }
-    else if (e.key === '2') { state.activeTab = 'analytics'; renderPanelContent(true); if (isCdpMode) renderPortal(); }
-    else if (e.key === '3') { state.activeTab = 'steps'; renderPanelContent(true); if (isCdpMode) renderPortal(); }
-    else if (e.key === '4') { state.activeTab = 'settings'; renderPanelContent(true); if (isCdpMode) renderPortal(); }
+    if (e.key === 'Escape') {
+      if (state.ratePopOpen) {
+        state.ratePopOpen = false;
+        state.ratePopPinned = false;
+        syncRatePopDom();
+        return;
+      }
+      if (isCdpMode) {
+        state.panelOpen = false;
+        state.runningPinned = false;
+        state.runningHoverOpen = false;
+        state.hoverOpen = false;
+        renderPortal();
+        renderCapsule(true);
+      }
+    } else if (e.key === '1') { state.activeTab = 'overview'; state.ratePopOpen = false; state.ratePopPinned = false; renderPanelContent(true); if (isCdpMode) renderPortal(); }
+    else if (e.key === '2') { state.activeTab = 'analytics'; state.ratePopOpen = false; state.ratePopPinned = false; renderPanelContent(true); if (isCdpMode) renderPortal(); }
+    else if (e.key === '3') { state.activeTab = 'steps'; state.ratePopOpen = false; state.ratePopPinned = false; renderPanelContent(true); if (isCdpMode) renderPortal(); }
+    else if (e.key === '4') { state.activeTab = 'settings'; state.ratePopOpen = false; state.ratePopPinned = false; renderPanelContent(true); if (isCdpMode) renderPortal(); }
   }
 
   function onWindowResize() {
@@ -2213,6 +2469,7 @@
       '<div class="cx-web-frame"></div>';
 
     bindInteractiveEvents(webRoot);
+    document.addEventListener('pointerdown', onDocPointerDown, true);
     document.addEventListener('keydown', onDocKeyDown);
 
     fetch('/api/telemetry').then((r) => r.json()).then((snap) => pushTelemetry(snap)).catch(() => {});
@@ -2228,6 +2485,7 @@
     disposed = true;
     if (hoverCloseTimer) clearTimeout(hoverCloseTimer);
     if (runningCloseTimer) clearTimeout(runningCloseTimer);
+    if (ratePopCloseTimer) clearTimeout(ratePopCloseTimer);
     if (state.toastTimer) clearTimeout(state.toastTimer);
     if (liveTickTimer) clearInterval(liveTickTimer);
     if (dockObserver) { dockObserver.disconnect(); dockObserver = null; }

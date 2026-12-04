@@ -54,7 +54,7 @@ function formatMonthKey(d) {
 }
 
 export function buildCycleStats(sessions, rateLimits, nowMs = Date.now()) {
-  const computeWindow = (windowMinutes, resetsAtSec) => {
+  const computeWindow = (windowMinutes, resetsAtSec, usedPercent = null) => {
     const winMs = (windowMinutes > 0 ? windowMinutes : 300) * 60 * 1000;
     const resetMs = resetsAtSec > 0 ? (resetsAtSec > 1e12 ? resetsAtSec : resetsAtSec * 1000) : 0;
     const startMs = resetMs > nowMs ? resetMs - winMs : nowMs - winMs;
@@ -74,18 +74,307 @@ export function buildCycleStats(sessions, rateLimits, nowMs = Date.now()) {
         }
       }
     }
-    return { startMs, totalTokens, outputTokens, costUsd, steps };
+    const pct = Number(usedPercent);
+    const hasRatio = Number.isFinite(pct) && pct > 0;
+    const eqFullUsd = hasRatio && costUsd > 0 ? Number((costUsd / (pct / 100)).toFixed(2)) : null;
+    const eqFullTokens = hasRatio && totalTokens > 0 ? Math.round(totalTokens / (pct / 100)) : null;
+    return { startMs, totalTokens, outputTokens, costUsd, steps, eqFullUsd, eqFullTokens };
   };
 
   return {
     primary5h: computeWindow(
       rateLimits?.primary?.windowMinutes || 300,
-      rateLimits?.primary?.resetsAt || 0
+      rateLimits?.primary?.resetsAt || 0,
+      rateLimits?.primary?.usedPercent
     ),
     weekly: computeWindow(
       rateLimits?.secondary?.windowMinutes || 10080,
-      rateLimits?.secondary?.resetsAt || 0
+      rateLimits?.secondary?.resetsAt || 0,
+      rateLimits?.secondary?.usedPercent
     ),
+  };
+}
+
+/**
+ * Compute empirical per-model and pool-wide quota burn-rate estimates (%/$),
+ * relative multipliers (1.0x / 2.5x ...), and equivalent full-pool USD + Token
+ * capacities from rollout `rate_limits` delta sequences (with cycle-ratio fallback).
+ */
+export function buildQuotaRateEstimate(
+  sessions,
+  rateLimits,
+  cycleStats,
+  { pricingCatalog = null, modelsCache = null, modelNaming = 'short' } = {}
+) {
+  const allEvents = [];
+  const allSteps = [];
+
+  for (const sess of sessions || []) {
+    const evs = sess.parsed?.rateLimitEvents;
+    if (Array.isArray(evs)) {
+      for (const ev of evs) {
+        if (ev && Number(ev.tsMs) > 0) allEvents.push(ev);
+      }
+    }
+    const steps = sess.parsed?.steps;
+    if (Array.isArray(steps)) {
+      for (const s of steps) {
+        if (s && Number(s.timestampMs) > 0 && (s.totalTokens > 0 || (s.costKnown && s.costUsd > 0))) {
+          allSteps.push(s);
+        }
+      }
+    }
+  }
+
+  allEvents.sort((a, b) => a.tsMs - b.tsMs);
+  allSteps.sort((a, b) => a.timestampMs - b.timestampMs);
+
+  // Build prefix sums over sorted steps for fast interval aggregation
+  const stepCount = allSteps.length;
+  function lowerBound(tsMs) {
+    let lo = 0;
+    let hi = stepCount;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (allSteps[mid].timestampMs <= tsMs) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  function sumStepsInInterval(fromTsMs, toTsMs) {
+    const startIdx = lowerBound(fromTsMs);
+    let costUsd = 0;
+    let totalTokens = 0;
+    let steps = 0;
+    const byModelCost = new Map();
+    const byModelTokens = new Map();
+    for (let i = startIdx; i < stepCount; i += 1) {
+      const s = allSteps[i];
+      if (s.timestampMs > toTsMs) break;
+      const mKey = String(s.model || 'unknown').trim() || 'unknown';
+      const c = s.costKnown && Number.isFinite(s.costUsd) && s.costUsd > 0 ? s.costUsd : 0;
+      const tok = Math.max(0, Number(s.totalTokens) || 0);
+      costUsd += c;
+      totalTokens += tok;
+      steps += 1;
+      byModelCost.set(mKey, (byModelCost.get(mKey) || 0) + c);
+      byModelTokens.set(mKey, (byModelTokens.get(mKey) || 0) + tok);
+    }
+    return { costUsd, totalTokens, steps, byModelCost, byModelTokens };
+  }
+
+  const createAcc = () => ({ deltaPct: 0, costUsd: 0, tokens: 0, samples: 0 });
+  const pool5h = createAcc();
+  const poolWk = createAcc();
+  const modelMap = new Map();
+  const getModelBucket = (modelId) => {
+    let entry = modelMap.get(modelId);
+    if (!entry) {
+      entry = { modelId, w5h: createAcc(), wWk: createAcc() };
+      modelMap.set(modelId, entry);
+    }
+    return entry;
+  };
+
+  let anchor5h = null;
+  let anchorWk = null;
+
+  // Check if any competing model had steps during or right after this tick interval (prevents concurrent cross-attribution)
+  function hasConcurrentOtherModel(dominantModel, fromTsMs, toTsMs) {
+    const padStart = lowerBound(fromTsMs);
+    const padEnd = toTsMs + 15_000;
+    for (let i = padStart; i < stepCount; i += 1) {
+      const s = allSteps[i];
+      if (s.timestampMs > padEnd) break;
+      const mKey = String(s.model || 'unknown').trim() || 'unknown';
+      if (mKey !== 'unknown' && mKey !== dominantModel) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const recordTransition = (windowKind, anchor, currTs, currUsed, currReset) => {
+    if (currUsed == null || !Number.isFinite(currUsed)) return anchor;
+    if (!anchor) return { tsMs: currTs, used: currUsed, resetsAt: currReset || 0 };
+
+    const hasResets = anchor.resetsAt > 0 && currReset > 0;
+    const isNewCycle = hasResets
+      ? currReset - anchor.resetsAt > 180
+      : currUsed + 10 < anchor.used;
+    const isStaleCycle = hasResets && anchor.resetsAt - currReset > 180;
+
+    if (isStaleCycle) {
+      // Stale event from a previous reset cycle reported late
+      return anchor;
+    }
+    if (isNewCycle) {
+      return { tsMs: currTs, used: currUsed, resetsAt: currReset || 0 };
+    }
+    if (currUsed <= anchor.used) {
+      // Same reset cycle: ignore flat or out-of-order lower readings from concurrent threads
+      return anchor;
+    }
+
+    const deltaPct = currUsed - anchor.used;
+    const dtMs = currTs - anchor.tsMs;
+    const maxGapMs = windowKind === '5h' ? 6 * 3600 * 1000 : 72 * 3600 * 1000;
+    if (deltaPct > 0 && deltaPct <= 30 && dtMs > 0 && dtMs <= maxGapMs) {
+      const iv = sumStepsInInterval(anchor.tsMs, currTs);
+      if (iv.steps > 0 && iv.costUsd >= 0.02 && iv.totalTokens >= 10_000) {
+        const poolAcc = windowKind === '5h' ? pool5h : poolWk;
+        poolAcc.deltaPct += deltaPct;
+        poolAcc.costUsd += iv.costUsd;
+        poolAcc.tokens += iv.totalTokens;
+        poolAcc.samples += 1;
+
+        // Attribute to single model when one model accounts for >= 85% of interval cost
+        // and no other model overlapped near the tick boundary
+        let topModel = '';
+        let topCost = 0;
+        for (const [mId, mCost] of iv.byModelCost.entries()) {
+          if (mCost > topCost) {
+            topCost = mCost;
+            topModel = mId;
+          }
+        }
+        if (
+          topModel &&
+          topModel !== 'unknown' &&
+          topCost / iv.costUsd >= 0.85 &&
+          !hasConcurrentOtherModel(topModel, anchor.tsMs, currTs)
+        ) {
+          const mb = getModelBucket(topModel);
+          const mAcc = windowKind === '5h' ? mb.w5h : mb.wWk;
+          mAcc.deltaPct += deltaPct;
+          mAcc.costUsd += iv.costUsd;
+          mAcc.tokens += iv.totalTokens;
+          mAcc.samples += 1;
+        }
+      }
+    }
+    return { tsMs: currTs, used: currUsed, resetsAt: currReset || anchor.resetsAt };
+  };
+
+  for (const ev of allEvents) {
+    anchor5h = recordTransition('5h', anchor5h, ev.tsMs, ev.pUsed, ev.pReset);
+    anchorWk = recordTransition('weekly', anchorWk, ev.tsMs, ev.sUsed, ev.sReset);
+  }
+
+  const deriveMetrics = (acc, minSamples = 1) => {
+    if (!acc || acc.samples < minSamples || acc.deltaPct <= 0 || acc.costUsd <= 0) {
+      return { ratePctPerUsd: null, eqFullUsd: null, eqFullTokens: null, samples: acc?.samples || 0 };
+    }
+    const ratePctPerUsd = acc.deltaPct / acc.costUsd;
+    const eqFullUsd = 100 / ratePctPerUsd;
+    const eqFullTokens = acc.tokens > 0 ? Math.round(100 / (acc.deltaPct / acc.tokens)) : null;
+    return {
+      ratePctPerUsd: Number(ratePctPerUsd.toFixed(3)),
+      eqFullUsd: Number(eqFullUsd.toFixed(1)),
+      eqFullTokens,
+      samples: acc.samples,
+    };
+  };
+
+  // Per-model empirical burn rates (require >= 2 clean samples per model window to filter quantization noise)
+  const models = [];
+  for (const entry of modelMap.values()) {
+    const m5 = deriveMetrics(entry.w5h, 2);
+    const mw = deriveMetrics(entry.wWk, 2);
+    if (m5.ratePctPerUsd == null && mw.ratePctPerUsd == null) continue;
+    const displayName = pricingCatalog
+      ? pricingCatalog.formatModelName(entry.modelId, { naming: modelNaming, modelsCache })
+      : entry.modelId;
+    models.push({
+      modelId: entry.modelId,
+      model: displayName,
+      multiplier: null,
+      rate5hPctPerUsd: m5.ratePctPerUsd,
+      rateWeeklyPctPerUsd: mw.ratePctPerUsd,
+      eqFull5hUsd: m5.eqFullUsd,
+      eqFullWeeklyUsd: mw.eqFullUsd,
+      eqFull5hTokens: m5.eqFullTokens,
+      eqFullWeeklyTokens: mw.eqFullTokens,
+      samples5h: m5.samples,
+      samplesWeekly: mw.samples,
+      samples: Math.max(m5.samples, mw.samples),
+    });
+  }
+
+  // Relative multiplier normalized against the lowest-burn model (matching Antigravity 1.0x baseline)
+  if (models.length >= 2) {
+    const allHave5h = models.every((m) => m.rate5hPctPerUsd != null && m.rate5hPctPerUsd > 0);
+    const allHaveWk = models.every((m) => m.rateWeeklyPctPerUsd != null && m.rateWeeklyPctPerUsd > 0);
+    const basisList = allHave5h
+      ? models.map((m) => m.rate5hPctPerUsd)
+      : allHaveWk
+        ? models.map((m) => m.rateWeeklyPctPerUsd)
+        : models.map((m) => m.rate5hPctPerUsd ?? m.rateWeeklyPctPerUsd ?? 0);
+    const positive = basisList.filter((v) => v > 0);
+    const minBasis = positive.length ? Math.min(...positive) : 0;
+    if (minBasis > 0) {
+      for (let i = 0; i < models.length; i += 1) {
+        if (basisList[i] > 0) {
+          models[i].multiplier = Number((basisList[i] / minBasis).toFixed(1));
+        }
+      }
+    }
+  }
+
+  models.sort(
+    (a, b) =>
+      (b.multiplier ?? 0) - (a.multiplier ?? 0) ||
+      (b.rate5hPctPerUsd ?? b.rateWeeklyPctPerUsd ?? 0) -
+        (a.rate5hPctPerUsd ?? a.rateWeeklyPctPerUsd ?? 0) ||
+      b.samples - a.samples ||
+      a.model.localeCompare(b.model)
+  );
+
+  // Pool-wide fallback: prefer empirical transitions, fall back to current-cycle ratio
+  const emp5h = deriveMetrics(pool5h);
+  const empWk = deriveMetrics(poolWk);
+
+  const p5Used = Number(rateLimits?.primary?.usedPercent);
+  const cyc5Cost = Number(cycleStats?.primary5h?.costUsd) || 0;
+  const cyc5Tok = Number(cycleStats?.primary5h?.totalTokens) || 0;
+  const hasCyc5 = Number.isFinite(p5Used) && p5Used > 0 && cyc5Cost > 0;
+
+  const wkUsed = Number(rateLimits?.secondary?.usedPercent);
+  const cycWkCost = Number(cycleStats?.weekly?.costUsd) || 0;
+  const cycWkTok = Number(cycleStats?.weekly?.totalTokens) || 0;
+  const hasCycWk = Number.isFinite(wkUsed) && wkUsed > 0 && cycWkCost > 0;
+
+  const rate5hPctPerUsd =
+    emp5h.ratePctPerUsd ?? (hasCyc5 ? Number((p5Used / cyc5Cost).toFixed(3)) : null);
+  const eqFull5hUsd =
+    emp5h.eqFullUsd ?? (hasCyc5 ? Number((cyc5Cost / (p5Used / 100)).toFixed(1)) : null);
+  const eqFull5hTokens =
+    emp5h.eqFullTokens ?? (hasCyc5 && cyc5Tok > 0 ? Math.round(cyc5Tok / (p5Used / 100)) : null);
+  const source5h = emp5h.ratePctPerUsd != null ? 'empirical' : hasCyc5 ? 'cycle_ratio' : null;
+
+  const rateWeeklyPctPerUsd =
+    empWk.ratePctPerUsd ?? (hasCycWk ? Number((wkUsed / cycWkCost).toFixed(3)) : null);
+  const eqFullWeeklyUsd =
+    empWk.eqFullUsd ?? (hasCycWk ? Number((cycWkCost / (wkUsed / 100)).toFixed(1)) : null);
+  const eqFullWeeklyTokens =
+    empWk.eqFullTokens ?? (hasCycWk && cycWkTok > 0 ? Math.round(cycWkTok / (wkUsed / 100)) : null);
+  const sourceWeekly = empWk.ratePctPerUsd != null ? 'empirical' : hasCycWk ? 'cycle_ratio' : null;
+
+  return {
+    rate5hPctPerUsd,
+    rateWeeklyPctPerUsd,
+    eqFull5hUsd,
+    eqFullWeeklyUsd,
+    eqFull5hTokens,
+    eqFullWeeklyTokens,
+    samples5h: emp5h.samples,
+    samplesWeekly: empWk.samples,
+    source5h,
+    sourceWeekly,
+    isPreliminary5h: source5h === 'cycle_ratio',
+    isPreliminaryWeekly: sourceWeekly === 'cycle_ratio',
+    models,
   };
 }
 

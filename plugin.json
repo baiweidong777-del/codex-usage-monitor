@@ -1,7 +1,7 @@
 {
   "name": "codex-usage-monitor",
   "displayName": "Codex Usage & Speed Monitor",
-  "version": "1.3.4",
+  "version": "1.4.0",
   "description": "Monitor live generation speed (tok/s), TTFT, context window breakdown, 5h/weekly rate limits, and historical consumption in OpenAI Codex Desktop & CLI.",
   "mcpServers": "./.mcp.json"
 }
