@@ -8,6 +8,7 @@ import { closeSync, openSync, readSync, statSync } from 'node:fs';
 import { CONTEXT_CHANNELS } from '../shared/constants.mjs';
 
 const CHARS_PER_TOKEN_EST = 3.6;
+const RUNNING_FILE_GRACE_MS = 90_000;
 
 function parseTsMs(ts) {
   if (typeof ts === 'number' && Number.isFinite(ts)) {
@@ -684,6 +685,9 @@ export class RolloutParserCache {
 
     let state = this.cache.get(filePath);
     if (state && state.fileSize === stat.size && state.mtimeMs === stat.mtimeMs) {
+      if (state.summary.isRunning && Date.now() - state.mtimeMs >= RUNNING_FILE_GRACE_MS) {
+        state.summary = this.#buildSummary(state);
+      }
       return state.summary;
     }
 
@@ -775,7 +779,7 @@ export class RolloutParserCache {
 
     const activeTurn = state.activeTurnId ? state.turns.get(state.activeTurnId) : null;
     const nowMs = Date.now();
-    const recentlyModified = nowMs - state.mtimeMs < 90_000;
+    const recentlyModified = nowMs - state.mtimeMs < RUNNING_FILE_GRACE_MS;
     const isRunning = Boolean(activeTurn && activeTurn.status === 'inProgress' && recentlyModified);
 
     let lastKnownTtftMs = null;

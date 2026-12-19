@@ -1,6 +1,6 @@
 {
   "name": "codex-usage-monitor",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Local usage, speed (tok/s), TTFT, context window, and rate-limit monitor plugin for OpenAI Codex Desktop & CLI (zero external npm dependencies).",
   "type": "module",
   "bin": {
@@ -11,6 +11,7 @@
     "standalone": "node ./bin/codex-usage-monitor.mjs --no-cdp",
     "mcp": "node ./bin/mcp-entry.mjs",
     "statusline": "node ./bin/codex-usage-monitor.mjs --statusline",
+    "usage": "node ./bin/cli-usage.mjs",
     "test": "node --test ./test/*.test.mjs"
   },
   "engines": {

@@ -104,7 +104,7 @@ export function buildQuotaRateEstimate(
   sessions,
   rateLimits,
   cycleStats,
-  { pricingCatalog = null, modelsCache = null, modelNaming = 'short' } = {}
+  { pricingCatalog = null, modelsCache = null, modelNaming = 'short', modelFmtOpts = null } = {}
 ) {
   const allEvents = [];
   const allSteps = [];
@@ -284,7 +284,11 @@ export function buildQuotaRateEstimate(
     const mw = deriveMetrics(entry.wWk, 2);
     if (m5.ratePctPerUsd == null && mw.ratePctPerUsd == null) continue;
     const displayName = pricingCatalog
-      ? pricingCatalog.formatModelName(entry.modelId, { naming: modelNaming, modelsCache })
+      ? pricingCatalog.formatModelName(entry.modelId, {
+          naming: modelNaming,
+          ...(modelFmtOpts || {}),
+          modelsCache,
+        })
       : entry.modelId;
     models.push({
       modelId: entry.modelId,
@@ -378,14 +382,30 @@ export function buildQuotaRateEstimate(
   };
 }
 
+function medianOf(arr) {
+  if (!arr || arr.length === 0) return null;
+  const sorted = [...arr].sort((a, b) => a - b);
+  const mid = sorted.length >>> 1;
+  return sorted.length % 2 === 1 ? sorted[mid] : Math.round((sorted[mid - 1] + sorted[mid]) / 2);
+}
+
 export function buildAnalytics(sessions, {
   range = '7d',
   nowMs = Date.now(),
   pricingCatalog = null,
   modelsCache = null,
   modelNaming = 'short',
+  modelFmtOpts = null,
+  visibleModules = null,
 } = {}) {
   const win = resolveRangeWindow(range, nowMs);
+  const modSet = Array.isArray(visibleModules) ? new Set(visibleModules) : null;
+  const needCongestion = !modSet || modSet.has('congestion');
+  const needMonthly = !modSet || modSet.has('monthly');
+  const needRankings = !modSet || modSet.has('rankings');
+  const needSources = !modSet || modSet.has('sources');
+
+  const congestionByModel = new Map();
 
   let inputTokens = 0;
   let cachedInputTokens = 0;
@@ -528,7 +548,7 @@ export function buildAnalytics(sessions, {
         mEntry = {
           id: mKey,
           label: pricingCatalog
-            ? pricingCatalog.formatModelName(mKey, { naming: modelNaming, modelsCache })
+            ? pricingCatalog.formatModelName(mKey, { naming: modelNaming, ...(modelFmtOpts || {}), modelsCache })
             : mKey,
           steps: 0,
           inputTokens: 0,
@@ -557,7 +577,27 @@ export function buildAnalytics(sessions, {
         mEntry.tpsWeightedOut += s.outputTokens;
         mEntry.tpsWeightedMs += s.genDurationMs;
       }
-      if (!s.isCompaction && s.ttftMs != null) { mEntry.ttftSum += s.ttftMs; mEntry.ttftCount += 1; }
+      if (!s.isCompaction && s.ttftMs != null) {
+        mEntry.ttftSum += s.ttftMs;
+        mEntry.ttftCount += 1;
+        if (needCongestion) {
+          let cMod = congestionByModel.get(mKey);
+          if (!cMod) {
+            cMod = {
+              id: mKey,
+              label: mEntry.label,
+              allTtft: [],
+              hours: Array.from({ length: 24 }, (_, h) => ({ hour: h, ttftList: [], steps: 0, slowCount: 0 })),
+            };
+            congestionByModel.set(mKey, cMod);
+          }
+          const h = new Date(s.timestampMs).getHours();
+          cMod.allTtft.push(s.ttftMs);
+          cMod.hours[h].ttftList.push(s.ttftMs);
+          cMod.hours[h].steps += 1;
+          if (s.ttftMs >= 8000) cMod.hours[h].slowCount += 1;
+        }
+      }
 
       // Project ranking
       const pKey = sess.projectName || '未归类工作区';
@@ -673,12 +713,62 @@ export function buildAnalytics(sessions, {
     .sort((a, b) => b.totalTokens - a.totalTokens)
     .slice(0, 20);
 
-  const sources = [...bySource.values()]
-    .map((s) => ({
-      ...s,
-      share: totalTokens > 0 ? s.totalTokens / totalTokens : 0,
-    }))
-    .sort((a, b) => b.totalTokens - a.totalTokens);
+  const sources = needSources
+    ? [...bySource.values()]
+        .map((s) => ({
+          ...s,
+          share: totalTokens > 0 ? s.totalTokens / totalTokens : 0,
+        }))
+        .sort((a, b) => b.totalTokens - a.totalTokens)
+    : [];
+
+  // Per-Model Hourly Congestion Radar (P50 TTFT baseline + hourly ratio + slow-TTFT rate)
+  let congestionRadar = { models: [], peakHour: null, quietHour: null, overallP50Ms: null };
+  if (needCongestion && congestionByModel.size > 0) {
+    const allTtftGlobal = [];
+    const hourAgg = Array.from({ length: 24 }, (_, h) => ({ hour: h, ratioSum: 0, weight: 0 }));
+    const radarModels = [...congestionByModel.values()]
+      .filter((m) => m.allTtft.length >= 2)
+      .sort((a, b) => b.allTtft.length - a.allTtft.length)
+      .slice(0, 6)
+      .map((m) => {
+        for (const v of m.allTtft) allTtftGlobal.push(v);
+        const baselineMs = Math.max(400, medianOf(m.allTtft) || 1000);
+        const cells = m.hours.map((hb) => {
+          if (hb.steps === 0) {
+            return { hour: hb.hour, steps: 0, p50TtftMs: null, ratio: null, slowRate: 0, level: 0 };
+          }
+          const p50 = medianOf(hb.ttftList) || baselineMs;
+          const ratio = Number((p50 / baselineMs).toFixed(2));
+          const slowRate = Number((hb.slowCount / hb.steps).toFixed(2));
+          let level = 1;
+          if (ratio >= 2.0 || slowRate >= 0.35) level = 4;
+          else if (ratio >= 1.45 || slowRate >= 0.2) level = 3;
+          else if (ratio >= 1.15) level = 2;
+          hourAgg[hb.hour].ratioSum += ratio * hb.steps;
+          hourAgg[hb.hour].weight += hb.steps;
+          return { hour: hb.hour, steps: hb.steps, p50TtftMs: p50, ratio, slowRate, level };
+        });
+        return {
+          id: m.id,
+          label: m.label,
+          sampleCount: m.allTtft.length,
+          baselineTtftMs: baselineMs,
+          cells,
+        };
+      });
+
+    const activeHours = hourAgg
+      .filter((h) => h.weight > 0)
+      .map((h) => ({ hour: h.hour, avgRatio: h.ratioSum / h.weight, weight: h.weight }));
+    activeHours.sort((a, b) => b.avgRatio - a.avgRatio);
+    congestionRadar = {
+      models: radarModels,
+      peakHour: activeHours.length ? activeHours[0].hour : null,
+      quietHour: activeHours.length ? activeHours[activeHours.length - 1].hour : null,
+      overallP50Ms: medianOf(allTtftGlobal),
+    };
+  }
 
   return {
     range: win.range,
@@ -700,11 +790,12 @@ export function buildAnalytics(sessions, {
       avgTtftMs: ttftCount > 0 ? Math.round(ttftSum / ttftCount) : null,
     },
     trend,
-    monthly,
+    monthly: needMonthly ? monthly : [],
     heatmap,
-    models,
-    projects,
-    sessions: topSessions,
+    congestionRadar,
+    models: needRankings ? models : [],
+    projects: needRankings ? projects : [],
+    sessions: needRankings ? topSessions : [],
     sources,
   };
 }

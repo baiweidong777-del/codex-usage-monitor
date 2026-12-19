@@ -1,10 +1,11 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-04T00:00:00Z",
+  "updatedAt": "2026-12-19T00:00:00Z",
   "defaultFxUsdToCny": 7.25,
   "pricing": {
-    "gpt-6.2-sol": { "input": 2.50, "cache": 0.125, "output": 12.50, "short": "gpt-6.2-sol", "family": "GPT-6.2", "contextWindow": 500000 },
-    "gpt-6.2-astra": { "input": 10.00, "cache": 1.00, "output": 50.00, "short": "gpt-6.2-astra", "family": "GPT-6.2", "contextWindow": 272000 },
+    "gpt-6.3-astra": { "input": 8.00, "cache": 0.40, "output": 40.00, "short": "gpt-6.3-astra", "family": "GPT-6.3", "contextWindow": 272000 },
+    "gpt-6.2-sol": { "input": 2.00, "cache": 0.10, "output": 10.00, "short": "gpt-6.2-sol", "family": "GPT-6.2", "contextWindow": 500000 },
+    "gpt-6.2-astra": { "input": 8.00, "cache": 0.40, "output": 40.00, "short": "gpt-6.2-astra", "family": "GPT-6.2", "contextWindow": 272000 },
     "gpt-6.1-sol": { "input": 2.00, "cache": 0.10, "output": 10.00, "short": "gpt-6.1-sol", "family": "GPT-6.1", "contextWindow": 500000 },
     "gpt-6.1-terra": { "input": 1.00, "cache": 0.05, "output": 5.00, "short": "gpt-6.1-terra", "family": "GPT-6.1", "contextWindow": 500000 },
     "gpt-reserve": { "input": 5.00, "cache": 0.50, "output": 25.00, "short": "gpt-reserve", "family": "GPT-6", "contextWindow": 272000 },

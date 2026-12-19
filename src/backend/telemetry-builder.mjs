@@ -1,10 +1,30 @@
 /**
  * @fileoverview Assembles the complete telemetry snapshot consumed by the Overlay Capsule,
- * Hover Quick-View, 4-Tab Panel, Standalone Web UI, and CLI StatusLine.
+ * Composer Bar, Hover Quick-View, 4-Tab Panel, Standalone Web UI, and CLI StatusLine.
+ * v1.5.0: adds 5-cause single-step Prompt Cache Miss Attribution, By-Turn Rollup view,
+ * Prompt Cache TTL Expiry state, Quota Pace Marker & Depletion Forecast, and full model display rules.
  */
 
 import { PLUGIN_VERSION } from '../shared/constants.mjs';
 import { buildAnalytics, buildCycleStats, buildQuotaRateEstimate } from './analytics.mjs';
+
+const CACHE_MISS_LABELS = Object.freeze({
+  compaction: '上下文压缩重建',
+  model_switch: '模型/档位切换',
+  ttl_expired: '缓存 TTL 过期',
+  prefix_changed: '输入前缀变更',
+  upstream_miss: '上游缓存未命中',
+});
+
+function buildModelFmtOpts(settings) {
+  return {
+    naming: settings?.modelNaming || 'short',
+    modelDisplayBase: settings?.modelDisplayBase || '',
+    modelCodeMode: settings?.modelCodeMode || 'off',
+    hideVendorPrefix: Boolean(settings?.hideVendorPrefix),
+    hideReasoningEffort: Boolean(settings?.hideReasoningEffort),
+  };
+}
 
 function pickActiveSession(sessions, { selectedSessionId = '', hostTitle = '', hostThreadId = '' } = {}) {
   const nonEmpty = sessions.filter((s) => s.parsed && s.parsed.stepCount > 0);
@@ -40,7 +60,13 @@ function pickActiveSession(sessions, { selectedSessionId = '', hostTitle = '', h
   return primary || pool[0];
 }
 
-function summarizeSessionForList(s, pricingCatalog, modelsCache, naming) {
+function sessionPhase(session) {
+  if (!session.isRunning) return 'idle';
+  const phase = session.parsed?.activePhase;
+  return phase && phase !== 'idle' ? phase : 'running';
+}
+
+function summarizeSessionForList(s, pricingCatalog, modelsCache, modelFmtOpts) {
   const p = s.parsed;
   return {
     id: s.id,
@@ -52,11 +78,11 @@ function summarizeSessionForList(s, pricingCatalog, modelsCache, naming) {
     subagentRole: s.subagentRole,
     parentThreadId: s.parentThreadId,
     isRunning: s.isRunning,
-    activePhase: p?.activePhase || 'idle',
+    activePhase: sessionPhase(s),
     updatedAtMs: s.updatedAtMs,
     model: s.currentModel,
     modelLabel: pricingCatalog
-      ? pricingCatalog.formatModelName(s.currentModel, { naming, effort: s.currentEffort, modelsCache })
+      ? pricingCatalog.formatModelName(s.currentModel, { ...modelFmtOpts, effort: s.currentEffort, modelsCache })
       : s.currentModel,
     stepCount: p?.stepCount || 0,
     totalTokens: p?.totalUsage?.totalTokens || s.dbTokensUsed || 0,
@@ -67,7 +93,58 @@ function summarizeSessionForList(s, pricingCatalog, modelsCache, naming) {
   };
 }
 
+/**
+ * Diagnose deterministic prompt-cache cliff cause for a step relative to the previous step
+ * on the same session/agent thread.
+ */
+function diagnoseStepCacheMiss(step, prevStep, { pricingCatalog, ttlMs }) {
+  if (!prevStep || step.inputTokens < 8000) return null;
+  const hit = Number(step.cacheHitRate || 0);
+  const prevHit = Number(prevStep.cacheHitRate || 0);
+  const sharpDrop = prevHit >= 0.65 && prevHit - hit >= 0.25;
+  const lowHit = hit < 0.55 && prevStep.inputTokens >= 8000;
+  if (!sharpDrop && !lowHit) return null;
+
+  const gapMs = Math.max(0, (step.timestampMs || 0) - (prevStep.timestampMs || 0));
+  let cause = 'upstream_miss';
+  if (step.isCompaction || prevStep.isCompaction) {
+    cause = 'compaction';
+  } else if (
+    step.model !== prevStep.model ||
+    (step.effort && prevStep.effort && step.effort !== prevStep.effort)
+  ) {
+    cause = 'model_switch';
+  } else if (gapMs > ttlMs) {
+    cause = 'ttl_expired';
+  } else if (
+    step.inputTokens - prevStep.inputTokens > Math.max(12_000, prevStep.inputTokens * 0.35) ||
+    step.inputTokens < prevStep.inputTokens * 0.7
+  ) {
+    cause = 'prefix_changed';
+  }
+
+  const uncached = Math.max(0, step.inputTokens - (step.cachedInputTokens || 0));
+  const expectedCached = Math.min(step.inputTokens, Math.round(prevStep.inputTokens * 0.85));
+  const missedTokens = Math.min(uncached, Math.max(0, expectedCached - (step.cachedInputTokens || 0)));
+  const rate = pricingCatalog ? pricingCatalog.lookup(step.model) : null;
+  const extraCostUsd =
+    rate && missedTokens > 0
+      ? Number(((missedTokens / 1_000_000) * Math.max(0, rate.input - rate.cache)).toFixed(4))
+      : 0;
+
+  return {
+    cause,
+    label: CACHE_MISS_LABELS[cause] || cause,
+    missedTokens,
+    extraCostUsd,
+    gapSec: Math.round(gapMs / 1000),
+    prevHitRate: Number(prevHit.toFixed(3)),
+  };
+}
+
 function buildStepsPayload(activeSession, allSessions, { pricingCatalog, modelsCache, settings }) {
+  const modelFmtOpts = buildModelFmtOpts(settings);
+  const ttlMs = Math.max(60_000, (Number(settings.promptCacheTtlMinutes) || 5) * 60_000);
   const byId = new Map(allSessions.map((s) => [s.id, s]));
   const related = [];
 
@@ -90,27 +167,33 @@ function buildStepsPayload(activeSession, allSessions, { pricingCatalog, modelsC
   const mergedSteps = [];
   for (const item of related) {
     const steps = item.sess.parsed?.steps || [];
+    let prevStep = null;
     for (const st of steps) {
+      const cacheMiss = diagnoseStepCacheMiss(st, prevStep, { pricingCatalog, ttlMs });
       mergedSteps.push({
         ...st,
         sessionId: item.sess.id,
         agentLabel: item.agentLabel,
         isSubagent: item.isSubagent,
+        cacheMiss,
         modelLabel: pricingCatalog
           ? pricingCatalog.formatModelName(st.model, {
-              naming: settings.modelNaming,
+              ...modelFmtOpts,
               effort: st.effort,
               modelsCache,
             })
           : st.model,
       });
+      prevStep = st;
     }
   }
   mergedSteps.sort((a, b) => a.timestampMs - b.timestampMs);
 
-  // Assign chronological displayIndex & turn group indices (for Turn Rail)
+  // Assign chronological displayIndex & turn group indices (for Turn Rail + By-Turn Rollup)
   const turnIdxMap = new Map();
+  const turnRollupMap = new Map();
   let turnCounter = 0;
+
   for (let i = 0; i < mergedSteps.length; i += 1) {
     const s = mergedSteps[i];
     s.displayIndex = i + 1;
@@ -119,21 +202,90 @@ function buildStepsPayload(activeSession, allSessions, { pricingCatalog, modelsC
       turnCounter += 1;
       turnIdxMap.set(tKey, turnCounter);
     }
-    s.turnGroupIndex = turnIdxMap.get(tKey);
+    const tNum = turnIdxMap.get(tKey);
+    s.turnGroupIndex = tNum;
+
+    let tr = turnRollupMap.get(tKey);
+    if (!tr) {
+      tr = {
+        turnKey: tKey,
+        turnIndex: tNum,
+        turnId: s.rootTurnId || s.turnId || `t-${tNum}`,
+        userPrompt: s.turnPrompt || s.userPrompt || '',
+        modelLabel: s.modelLabel || s.model,
+        startedAtMs: s.timestampMs,
+        endedAtMs: s.timestampMs,
+        elapsedMs: 0,
+        stepCount: 0,
+        startContextTokens: s.inputTokens || 0,
+        endContextTokens: s.inputTokens || 0,
+        netContextDelta: 0,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 0,
+        costUsd: 0,
+        hasCompaction: false,
+        cacheAnomalyCount: 0,
+        slowTtftCount: 0,
+        hasSubagent: false,
+        stepDisplayIndices: [],
+      };
+      turnRollupMap.set(tKey, tr);
+    }
+    if (!tr.userPrompt && (s.turnPrompt || s.userPrompt)) tr.userPrompt = s.turnPrompt || s.userPrompt;
+    tr.endedAtMs = Math.max(tr.endedAtMs, s.timestampMs);
+    tr.elapsedMs = Math.max(0, tr.endedAtMs - tr.startedAtMs) + (s.totalDurationMs && tr.stepCount === 0 ? s.totalDurationMs : 0);
+    tr.stepCount += 1;
+    tr.endContextTokens = s.inputTokens || tr.endContextTokens;
+    tr.netContextDelta = tr.endContextTokens - tr.startContextTokens;
+    tr.inputTokens += s.inputTokens || 0;
+    tr.cachedInputTokens += s.cachedInputTokens || 0;
+    tr.outputTokens += s.outputTokens || 0;
+    tr.reasoningTokens += s.reasoningTokens || 0;
+    tr.totalTokens += s.totalTokens || 0;
+    if (s.costKnown && s.costUsd != null) tr.costUsd += s.costUsd;
+    if (s.isCompaction) tr.hasCompaction = true;
+    if (s.cacheMiss) tr.cacheAnomalyCount += 1;
+    if (s.ttftMs != null && s.ttftMs > (settings.thresholdRules?.ttft?.warnAboveSec || 5) * 1000) {
+      tr.slowTtftCount += 1;
+    }
+    if (s.isSubagent) tr.hasSubagent = true;
+    tr.stepDisplayIndices.push(s.displayIndex);
   }
 
-  // Diagnostic quick-filter counts (matches Antigravity StepInspector)
+  const turns = [...turnRollupMap.values()]
+    .map((tr) => ({
+      ...tr,
+      cacheHitRate: tr.inputTokens > 0 ? tr.cachedInputTokens / tr.inputTokens : 0,
+    }))
+    .reverse();
+
+  // Diagnostic quick-filter counts & consolidated cache anomaly summary
+  const ttftWarnMs = (settings.thresholdRules?.ttft?.warnAboveSec || 5) * 1000;
   const quickFilterCounts = {
     all: mergedSteps.length,
     slowTtft: 0,
+    cacheAnomaly: 0,
     lowCache: 0,
     highOut: 0,
     reasoning: 0,
     compaction: 0,
     subagent: 0,
   };
+  const cacheByCause = {};
+  let totalCacheMissedTokens = 0;
+  let totalCacheExtraCostUsd = 0;
+
   for (const s of mergedSteps) {
-    if (s.ttftMs != null && s.ttftMs > 5000) quickFilterCounts.slowTtft += 1;
+    if (s.ttftMs != null && s.ttftMs > ttftWarnMs) quickFilterCounts.slowTtft += 1;
+    if (s.cacheMiss) {
+      quickFilterCounts.cacheAnomaly += 1;
+      cacheByCause[s.cacheMiss.cause] = (cacheByCause[s.cacheMiss.cause] || 0) + 1;
+      totalCacheMissedTokens += s.cacheMiss.missedTokens || 0;
+      totalCacheExtraCostUsd += s.cacheMiss.extraCostUsd || 0;
+    }
     if (s.inputTokens > 0 && s.cacheHitRate < 0.5) quickFilterCounts.lowCache += 1;
     if (s.outputTokens > 2000) quickFilterCounts.highOut += 1;
     if (s.reasoningTokens > 0) quickFilterCounts.reasoning += 1;
@@ -141,7 +293,6 @@ function buildStepsPayload(activeSession, allSessions, { pricingCatalog, modelsC
     if (s.isSubagent) quickFilterCounts.subagent += 1;
   }
 
-  // Chronological speed/TTFT trend series (last 80 non-compaction steps for Summary chart)
   const trendSeries = mergedSteps
     .filter((s) => !s.isCompaction && (s.tps != null || s.ttftMs != null))
     .slice(-80)
@@ -153,7 +304,6 @@ function buildStepsPayload(activeSession, allSessions, { pricingCatalog, modelsC
       outputTokens: s.outputTokens,
     }));
 
-  // Model summary within this session
   const modelMap = new Map();
   for (const s of mergedSteps) {
     const key = s.model || 'unknown';
@@ -162,7 +312,7 @@ function buildStepsPayload(activeSession, allSessions, { pricingCatalog, modelsC
       entry = {
         model: key,
         modelLabel: pricingCatalog
-          ? pricingCatalog.formatModelName(key, { naming: settings.modelNaming, modelsCache })
+          ? pricingCatalog.formatModelName(key, { ...modelFmtOpts, modelsCache })
           : key,
         steps: 0,
         inputTokens: 0,
@@ -177,6 +327,7 @@ function buildStepsPayload(activeSession, allSessions, { pricingCatalog, modelsC
         tpsWeightedMs: 0,
         ttftSum: 0,
         ttftCount: 0,
+        cacheAnomalyCount: 0,
       };
       modelMap.set(key, entry);
     }
@@ -189,6 +340,7 @@ function buildStepsPayload(activeSession, allSessions, { pricingCatalog, modelsC
     entry.textTokens += s.textTokens;
     entry.totalTokens += s.totalTokens;
     if (s.costKnown && s.costUsd != null) entry.costUsd += s.costUsd;
+    if (s.cacheMiss) entry.cacheAnomalyCount += 1;
     if (!s.isCompaction && s.tps != null && s.genDurationMs > 0 && s.outputTokens > 0) {
       entry.tpsWeightedOut += s.outputTokens;
       entry.tpsWeightedMs += s.genDurationMs;
@@ -207,10 +359,96 @@ function buildStepsPayload(activeSession, allSessions, { pricingCatalog, modelsC
 
   return {
     items: mergedSteps.slice(-300).reverse(),
+    turns: turns.slice(0, 120),
     totalStepCount: mergedSteps.length,
+    totalTurnCount: turns.length,
     quickFilterCounts,
+    cacheAnomalySummary: {
+      totalCount: quickFilterCounts.cacheAnomaly,
+      totalMissedTokens: totalCacheMissedTokens,
+      totalExtraCostUsd: Number(totalCacheExtraCostUsd.toFixed(4)),
+      byCause: cacheByCause,
+    },
     trendSeries,
     byModel,
+  };
+}
+
+function buildQuotaPace(bucket, nowMs) {
+  if (!bucket || !bucket.resetsAt || !bucket.windowMinutes) return null;
+  const winMs = bucket.windowMinutes * 60 * 1000;
+  const resetMs = bucket.resetsAt > 1e12 ? bucket.resetsAt : bucket.resetsAt * 1000;
+  const startMs = resetMs - winMs;
+  if (resetMs <= nowMs || startMs >= nowMs) return null;
+
+  const elapsedMs = Math.max(0, nowMs - startMs);
+  const remainingWindowMs = Math.max(0, resetMs - nowMs);
+  const elapsedPct = Math.min(100, Math.max(0, Number(((elapsedMs / winMs) * 100).toFixed(1))));
+  const remainingTimePct = Number((100 - elapsedPct).toFixed(1));
+  const usedPct = Math.min(100, Math.max(0, Number(bucket.usedPercent) || 0));
+  const remPct = Math.max(0, 100 - usedPct);
+
+  const overPace = usedPct > 0 && elapsedPct > 0 && usedPct > elapsedPct + 2;
+  let depleteInMs = null;
+  let earlyByMs = null;
+  if (overPace && usedPct >= 2 && elapsedMs >= 60_000 && remPct > 0) {
+    const ratePerMs = usedPct / elapsedMs;
+    depleteInMs = Math.round(remPct / ratePerMs);
+    if (depleteInMs < remainingWindowMs) {
+      earlyByMs = Math.max(0, remainingWindowMs - depleteInMs);
+    }
+  }
+
+  return {
+    elapsedPct,
+    remainingTimePct,
+    overPace,
+    depleteInMs,
+    earlyByMs,
+  };
+}
+
+function buildPromptCacheState(activeParsed, settings, nowMs, skippedStepTsMs = 0) {
+  const ttlMs = Math.max(60_000, (Number(settings.promptCacheTtlMinutes) || 5) * 60_000);
+  const warnBeforeMs = Math.max(10_000, (Number(settings.promptCacheWarnBeforeSec) || 60) * 1000);
+  const minCtxPct = Number(settings.promptCacheMinContextPct ?? 20);
+  if (!activeParsed || !Array.isArray(activeParsed.steps) || activeParsed.steps.length === 0) {
+    return { status: 'idle', eligible: false, lastStepAtMs: 0, ttlMs, expiresAtMs: 0, remainingMs: 0, warnBeforeMs, skipped: false };
+  }
+
+  let latestValidStep = null;
+  for (let i = activeParsed.steps.length - 1; i >= 0; i -= 1) {
+    const st = activeParsed.steps[i];
+    if (!st.isCompaction && st.totalTokens > 0 && st.timestampMs > 0) {
+      latestValidStep = st;
+      break;
+    }
+  }
+  if (!latestValidStep) {
+    return { status: 'idle', eligible: false, lastStepAtMs: 0, ttlMs, expiresAtMs: 0, remainingMs: 0, warnBeforeMs, skipped: false };
+  }
+
+  const ctxPct = Math.round(((activeParsed.context?.ratio) || 0) * 100);
+  const eligible = !activeParsed.isRunning && ctxPct >= minCtxPct;
+  const lastStepAtMs = latestValidStep.timestampMs;
+  const expiresAtMs = lastStepAtMs + ttlMs;
+  const remainingMs = Math.max(0, expiresAtMs - nowMs);
+  const skipped = skippedStepTsMs > 0 && skippedStepTsMs === lastStepAtMs;
+
+  let status = 'fresh';
+  if (remainingMs <= 0) status = 'expired';
+  else if (remainingMs <= warnBeforeMs) status = 'warning';
+
+  return {
+    status,
+    eligible,
+    skipped,
+    contextPct: ctxPct,
+    lastStepAtMs,
+    ttlMs,
+    expiresAtMs,
+    remainingMs,
+    warnBeforeMs,
   };
 }
 
@@ -222,10 +460,12 @@ export function buildTelemetrySnapshot({
   analyticsRange = '7d',
   hostState = null,
   bridgeStatus = null,
+  skippedCacheStepTsMs = 0,
 }) {
   const nowMs = Date.now();
   const sessions = scanResult?.sessions || [];
   const modelsCache = scanResult?.modelsCache || new Map();
+  const modelFmtOpts = buildModelFmtOpts(settings);
 
   const active = pickActiveSession(sessions, {
     selectedSessionId,
@@ -237,7 +477,7 @@ export function buildTelemetrySnapshot({
   const runningSessions = sessions
     .filter((s) => s.isRunning)
     .map((s) => ({
-      ...summarizeSessionForList(s, pricingCatalog, modelsCache, settings.modelNaming),
+      ...summarizeSessionForList(s, pricingCatalog, modelsCache, modelFmtOpts),
       elapsedMs: s.activeTurnStartedMs ? Math.max(0, nowMs - s.activeTurnStartedMs) : 0,
     }));
 
@@ -255,7 +495,7 @@ export function buildTelemetrySnapshot({
           activePhase: child.parsed.activePhase || 'idle',
           stepCount: child.parsed.stepCount,
           modelLabel: pricingCatalog.formatModelName(child.currentModel, {
-            naming: settings.modelNaming,
+            ...modelFmtOpts,
             modelsCache,
           }),
           context: child.parsed.context,
@@ -267,6 +507,10 @@ export function buildTelemetrySnapshot({
   }
 
   const resolvedTtftMs = activeParsed?.latestTtftMs ?? activeParsed?.lastKnownTtftMs ?? null;
+  const latestTps = activeParsed?.latestTps ?? activeParsed?.lastKnownTps ?? null;
+  const lastStepTotalTps = activeParsed?.lastStep?.totalTps ?? null;
+  const promptCacheState = buildPromptCacheState(activeParsed, settings, nowMs, skippedCacheStepTsMs);
+
   const activeConversation = active
     ? {
         id: active.id,
@@ -283,12 +527,14 @@ export function buildTelemetrySnapshot({
         model: active.currentModel,
         effort: active.currentEffort,
         modelLabel: pricingCatalog.formatModelName(active.currentModel, {
-          naming: settings.modelNaming,
+          ...modelFmtOpts,
           effort: active.currentEffort,
           modelsCache,
         }),
         stepCount: activeParsed?.stepCount || 0,
-        latestTps: activeParsed?.latestTps ?? activeParsed?.lastKnownTps ?? null,
+        latestTps,
+        streamTps: latestTps,
+        fullRequestTps: lastStepTotalTps,
         avgTps: activeParsed?.avgTps ?? null,
         latestTtftMs: resolvedTtftMs,
         isFallbackTtft: activeParsed?.latestTtftMs == null && activeParsed?.lastKnownTtftMs != null,
@@ -315,6 +561,7 @@ export function buildTelemetrySnapshot({
           cacheHitRate: 0,
           channels: [],
         },
+        promptCacheState,
         subagents,
       }
     : null;
@@ -331,6 +578,8 @@ export function buildTelemetrySnapshot({
     pricingCatalog,
     modelsCache,
     modelNaming: settings.modelNaming,
+    modelFmtOpts,
+    visibleModules: settings.analyticsModules,
   });
 
   const rawRateLimits = scanResult?.rateLimits || activeParsed?.rateLimits || null;
@@ -339,15 +588,20 @@ export function buildTelemetrySnapshot({
     pricingCatalog,
     modelsCache,
     modelNaming: settings.modelNaming,
+    modelFmtOpts,
   });
+  const pace = {
+    primary: buildQuotaPace(rawRateLimits?.primary, nowMs),
+    secondary: buildQuotaPace(rawRateLimits?.secondary, nowMs),
+  };
   const rateLimits = rawRateLimits
-    ? { ...rawRateLimits, cycleStats, rateEstimate }
-    : { limitId: 'codex', primary: null, secondary: null, credits: null, updatedAtMs: 0, cycleStats, rateEstimate };
+    ? { ...rawRateLimits, cycleStats, rateEstimate, pace }
+    : { limitId: 'codex', primary: null, secondary: null, credits: null, updatedAtMs: 0, cycleStats, rateEstimate, pace };
 
   const recentSessions = sessions
     .filter((s) => !s.isSubagent)
     .slice(0, 40)
-    .map((s) => summarizeSessionForList(s, pricingCatalog, modelsCache, settings.modelNaming));
+    .map((s) => summarizeSessionForList(s, pricingCatalog, modelsCache, modelFmtOpts));
 
   return {
     version: PLUGIN_VERSION,

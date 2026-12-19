@@ -22,6 +22,7 @@ import { resolveCodexHome } from '../src/backend/codex-paths.mjs';
 import { CodexScanner } from '../src/backend/codex-scanner.mjs';
 import { resolveDataDir, SettingsStore } from '../src/backend/config.mjs';
 import { ensureDetachedDaemon } from '../src/backend/daemon-lock.mjs';
+import { runCliUsage } from './cli-usage.mjs';
 import { MonitorServiceFallbackError, printStatusLine } from '../src/backend/statusline.mjs';
 import { CodexMonitorService } from '../src/backend/monitor-service.mjs';
 import { PricingCatalog } from '../src/backend/pricing.mjs';
@@ -171,11 +172,16 @@ function uninstallWindowsStartup() {
 }
 
 async function main() {
+  if (process.argv[2] === 'usage') {
+    process.stdout.write(`${runCliUsage(process.argv.slice(3))}\n`);
+    return;
+  }
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
     console.log(`Codex Usage & Speed Monitor v${PLUGIN_VERSION}
 用法：
   node bin/codex-usage-monitor.mjs [选项]
+  node bin/codex-usage-monitor.mjs usage [overview|history|models|steps|quota|search] [选项]
 
 选项：
   --port <port>        本地 Web 监控面板端口（默认 ${DEFAULT_HTTP_PORT}）

@@ -63,23 +63,43 @@ export class PricingCatalog {
     return best;
   }
 
-  formatModelName(modelId, { naming = 'short', effort = '', modelsCache = null } = {}) {
+  formatModelName(
+    modelId,
+    {
+      naming = 'short',
+      modelDisplayBase = '',
+      modelCodeMode = 'off',
+      hideVendorPrefix = false,
+      hideReasoningEffort = false,
+      effort = '',
+      modelsCache = null,
+    } = {}
+  ) {
     const raw = String(modelId || '').trim();
     if (!raw) return '未知模型';
     const lower = raw.toLowerCase();
     const cached = modelsCache instanceof Map ? modelsCache.get(lower) : null;
     const info = this.lookup(lower);
 
-    let base = raw;
-    if (naming === 'display') {
-      base = cached?.displayName || info?.short || raw;
-    } else if (naming === 'short') {
-      base = info?.short || raw.replace(/^openai\//i, '');
+    const effectiveBase = modelDisplayBase || (naming === 'raw' ? 'raw' : 'official');
+    const cleanRaw = raw.replace(/^openai\//i, '');
+    const official = cached?.displayName || info?.short || cleanRaw;
+
+    let label = effectiveBase === 'raw' ? cleanRaw : official;
+    if (modelCodeMode === 'code_only') {
+      label = cleanRaw;
+    } else if (modelCodeMode === 'append' && cleanRaw.toLowerCase() !== label.toLowerCase()) {
+      label = `${label} [${cleanRaw}]`;
     }
-    if (effort && !base.toLowerCase().includes(String(effort).toLowerCase())) {
-      return `${base} (${effort})`;
+
+    if (hideVendorPrefix) {
+      label = label.replace(/^(?:openai\/|gpt-|codex-)/i, '');
     }
-    return base;
+
+    if (!hideReasoningEffort && effort && !label.toLowerCase().includes(String(effort).toLowerCase())) {
+      return `${label} (${effort})`;
+    }
+    return label;
   }
 
   estimateCost({

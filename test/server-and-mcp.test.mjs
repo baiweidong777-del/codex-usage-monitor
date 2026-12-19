@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, rmdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CodexMonitorService } from '../src/backend/monitor-service.mjs';
 import { normalizeSettings } from '../src/backend/config.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { CodexScanner } from '../src/backend/codex-scanner.mjs';
 
 test('normalizeSettings migrates legacy v1 default overviewMetrics to Antigravity 4-card default', () => {
   const migrated = normalizeSettings({
@@ -14,7 +16,13 @@ test('normalizeSettings migrates legacy v1 default overviewMetrics to Antigravit
   });
   assert.deepEqual(migrated.overviewMetrics, ['tps', 'ttft', 'avgTps', 'stepCost']);
   assert.equal(migrated.quotaDisplayMode, 'used');
-  assert.equal(migrated.settingsSchemaVersion, 2);
+  assert.equal(migrated.settingsSchemaVersion, 3);
+  assert.equal(migrated.modelDisplayBase, 'official');
+
+  // Legacy raw naming migrates cleanly to modelDisplayBase: 'raw'
+  const legacyRaw = normalizeSettings({ settingsSchemaVersion: 2, modelNaming: 'raw' });
+  assert.equal(legacyRaw.modelDisplayBase, 'raw');
+  assert.equal(legacyRaw.settingsSchemaVersion, 3);
 
   // User-customized v2 list must be preserved untouched
   const custom = normalizeSettings({
@@ -97,6 +105,42 @@ test('CodexMonitorService serves HTML, JSON telemetry, settings action, and CSV 
     assert.deepEqual(Array.from(csvBuf.slice(0, 3)), [0xef, 0xbb, 0xbf]);
     const csvText = new TextDecoder('utf-8').decode(csvBuf);
     assert.ok(csvText.startsWith('步骤,时间,代理'));
+
+    // Verify v1.5.0 FTS5 search endpoint & layout presets RPC
+    const searchRes = await fetch(`${base}/api/search?q=test`);
+    assert.equal(searchRes.status, 200);
+    const searchJson = await searchRes.json();
+    assert.equal(searchJson.ok, true);
+    assert.ok(Array.isArray(searchJson.data.items));
+
+    const applyPresetRes = await fetch(`${base}/api/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'applyPreset', payload: { id: 'diagnostic' } }),
+    });
+    const applyPresetJson = await applyPresetRes.json();
+    assert.equal(applyPresetJson.ok, true);
+    assert.equal(applyPresetJson.data.settings.mountMode, 'both');
+    assert.equal(applyPresetJson.data.settings.activePresetId, 'diagnostic');
+
+    const savePresetRes = await fetch(`${base}/api/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'savePreset', payload: { name: '我的诊断版面' } }),
+    });
+    const savePresetJson = await savePresetRes.json();
+    assert.equal(savePresetJson.ok, true);
+    const saved = savePresetJson.data.settings.layoutPresets.find((p) => p.name === '我的诊断版面');
+    assert.ok(saved && saved.id);
+
+    const delPresetRes = await fetch(`${base}/api/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'deletePreset', payload: { id: saved.id } }),
+    });
+    const delPresetJson = await delPresetRes.json();
+    assert.equal(delPresetJson.ok, true);
+    assert.equal(delPresetJson.data.settings.layoutPresets.length, 0);
   } finally {
     await service.stop();
     rmSync(tmpDir, { recursive: true, force: true });
@@ -157,4 +201,39 @@ test('Zero-tool MCP stdio entrypoint returns empty tools list and exits cleanly 
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('scanner counts a quiet current turn and ignores stale reviews and superseded turns', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'codex-monitor-running-turns-'));
+  const stateFile = join(home, 'state_5.sqlite');
+  const historyFile = join(home, 'thread_history_1.sqlite');
+  const rollout = join(home, 'quiet.jsonl');
+  t.after(() => {
+    for (const file of [stateFile, historyFile, rollout]) rmSync(file, { force: true });
+    rmdirSync(home);
+  });
+  const now = Math.floor(Date.now() / 1000);
+  const state = new DatabaseSync(stateFile);
+  const history = new DatabaseSync(historyFile);
+  try {
+    state.exec('CREATE TABLE threads (id, name, title, cwd, source, originator, model_provider, model, reasoning_effort, tokens_used, created_at, updated_at, archived, rollout_path, project_id, attached_thread_parent_id, agent_nickname, agent_role)');
+    history.exec('CREATE TABLE thread_turns (thread_id, turn_id, status, started_at, rollout_ordinal)');
+    const addThread = state.prepare('INSERT INTO threads (id, source, updated_at, rollout_path) VALUES (?, ?, ?, ?)');
+    const addTurn = history.prepare('INSERT INTO thread_turns VALUES (?, ?, ?, ?, ?)');
+    addThread.run('quiet', 'vscode', now - 420, rollout);
+    addThread.run('review', JSON.stringify({ subagent: { other: 'guardian' } }), now - 420, null);
+    addThread.run('ended', 'vscode', now, null);
+    for (const id of ['quiet', 'review', 'ended']) addTurn.run(id, 'first', 'inProgress', now - 420, 1);
+    addTurn.run('ended', 'second', 'completed', now, 2);
+    writeFileSync(rollout, JSON.stringify({
+      type: 'event_msg', timestamp: new Date((now - 420) * 1000).toISOString(),
+      payload: { type: 'task_started', turn_id: 'first' },
+    }) + '\n');
+    utimesSync(rollout, now - 420, now - 420);
+  } finally {
+    history.close();
+    state.close();
+  }
+  const { sessions } = new CodexScanner({ codexHome: home }).scan();
+  assert.deepEqual(sessions.filter(session => session.isRunning).map(session => session.id), ['quiet']);
 });

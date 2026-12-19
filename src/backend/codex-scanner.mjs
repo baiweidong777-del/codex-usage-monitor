@@ -139,10 +139,15 @@ export class CodexScanner {
     try {
       db = new DatabaseSync(dbPath, { readOnly: true });
       const rows = db.prepare(`
-        SELECT thread_id, turn_id, status, started_at
-        FROM thread_turns
-        WHERE status = 'inProgress'
-        ORDER BY started_at DESC
+        SELECT current.thread_id, current.turn_id, current.status, current.started_at
+        FROM thread_turns AS current
+        WHERE current.status = 'inProgress'
+          AND NOT EXISTS (
+            SELECT 1 FROM thread_turns AS newer
+            WHERE newer.thread_id = current.thread_id
+              AND newer.rollout_ordinal > current.rollout_ordinal
+          )
+        ORDER BY current.started_at DESC
         LIMIT 50
       `).all();
       for (const r of rows) {
@@ -204,9 +209,13 @@ export class CodexScanner {
 
         const activeTurnDb = activeTurnsMap.get(id);
         const fileRecentlyActive = parsed ? (nowMs - parsed.mtimeMs < 120_000) : (nowMs - updatedAtMs < 60_000);
+        // A desktop turn can keep running a tool while its rollout log is quiet.
+        // Guardian review logs can be left open, so keep the freshness check for them.
+        const isRecentDbTurn = activeTurnDb && activeTurnDb.startedAtMs > 0 &&
+          nowMs - activeTurnDb.startedAtMs < 4 * 3600 * 1000;
         const isRunning = Boolean(
           parsed?.isRunning ||
-          (activeTurnDb && fileRecentlyActive && (nowMs - activeTurnDb.startedAtMs < 4 * 3600 * 1000))
+          (isRecentDbTurn && (srcInfo.subagentRole !== 'guardian' || fileRecentlyActive))
         );
 
         if (parsed?.rateLimits && parsed.rateLimitsUpdatedAtMs >= freshestRateLimitsMs) {

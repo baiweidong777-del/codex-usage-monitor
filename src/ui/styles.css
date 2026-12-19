@@ -1,10 +1,11 @@
 /*
- * Codex Usage & Speed Monitor v1.2 — Unified Stylesheet
- * Feature-aligned with Antigravity Usage & Speed Monitor:
+ * Codex Usage & Speed Monitor v1.5 — Unified Stylesheet
+ * Feature-aligned with Antigravity Usage & Speed Monitor v1.6.5:
  * - Modern borderless UI layer ([data-modern-ui="true"]) + Classic hairline mode
- * - Anti-jitter fixed-width capsule slots & adaptive collapse (wide / compact / ring-only)
+ * - Anti-jitter fixed-width capsule slots, per-slot progressive folding & Composer dual-zone mount
  * - Auto light/dark host theming, 6 accent palettes, 8-channel context & 4-segment bars
- * - Calendar heatmap, 12-month stacked bars, session speed/TTFT line chart, turn guide rail
+ * - In-track quota pace marker, Prompt Cache expiry banner & edge glow, FTS5 session search
+ * - Per-model 24h congestion radar, By-Turn collapsible rollup, share card export modal
  */
 
 :host,
@@ -342,9 +343,127 @@
 .cx-slot-w-ttft { min-width: 42px; }
 .cx-slot-w-ctx { min-width: 48px; }
 .cx-slot-w-quota { min-width: 62px; }
+.cx-slot-w-quota-dual { min-width: 96px; }
 .cx-slot-w-cost { min-width: 48px; }
-.cx-slot-w-cache { min-width: 46px; }
+.cx-slot-w-cache { min-width: 48px; }
+.cx-slot-w-ttl { min-width: 66px; }
 .cx-slot-w-tok { min-width: 46px; }
+
+/* Composer Dual-Zone Bar Host */
+:host(.cx-composer-host) {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  margin-bottom: 6px;
+  pointer-events: auto !important;
+  user-select: none;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+  z-index: 2147482880;
+}
+
+.cx-composer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cx-composer-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-pill);
+  background: var(--surface-pill);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.cx-composer-pill:hover {
+  background: var(--surface-pill-hover);
+  border-color: var(--border-strong);
+}
+
+.cx-composer-pill.is-open {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+/* Prompt Cache Expiry Banner & Edge Glow */
+.cx-cache-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--metric-warn) 45%, var(--border-hairline));
+  background: var(--metric-warn-soft);
+  color: var(--text-primary);
+  font-size: calc(11.5px * var(--ui-font-scale));
+  line-height: 1.35;
+}
+
+.cx-cache-banner.is-expired {
+  border-color: color-mix(in srgb, var(--metric-danger) 45%, var(--border-hairline));
+  background: var(--metric-danger-soft);
+}
+
+.cx-cache-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cx-cache-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.cx-mini-btn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-card);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.cx-mini-btn:hover {
+  background: var(--surface-hover);
+}
+
+.cx-mini-btn.is-primary {
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
+  color: #ffffff;
+}
+
+.cx-mini-btn.is-primary:hover {
+  filter: brightness(1.06);
+}
 
 .cx-slot-tps { color: var(--metric-ok); font-weight: 600; }
 .cx-slot-tps.is-fast { color: var(--metric-fast); }
@@ -785,10 +904,18 @@ body.cx-web-body {
   transition: width 240ms var(--ease-modern);
 }
 
+.cx-kpi-cell.is-span-2 {
+  grid-column: span 2;
+}
+
 .cx-legend-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 5px 12px;
+}
+
+.cx-legend-grid.is-one-col {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .cx-legend-inline {
@@ -1171,6 +1298,353 @@ body.cx-web-body {
     transparent 3px 6px
   );
   transition: width 240ms var(--ease-modern);
+}
+
+/* In-Track Quota Pace Marker */
+.cx-pace-marker {
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--text-primary);
+  opacity: 0.72;
+  pointer-events: auto;
+  z-index: 3;
+  border-radius: 1px;
+}
+
+.cx-pace-marker.is-over {
+  background: var(--metric-warn);
+  opacity: 1;
+  box-shadow: 0 0 0 1px var(--surface-card);
+}
+
+/* Per-Model 24h Congestion Radar */
+.cx-radar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cx-radar-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cx-radar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: calc(11.5px * var(--ui-font-scale));
+}
+
+.cx-radar-grid {
+  display: grid;
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+  gap: 2px;
+}
+
+.cx-radar-cell {
+  height: 14px;
+  border-radius: 2.5px;
+  background: var(--hm-0);
+  transition: transform 90ms ease;
+}
+
+.cx-radar-cell:hover { transform: scale(1.22); z-index: 2; }
+.cx-radar-cell.lv-1 { background: color-mix(in srgb, var(--metric-ok) 62%, var(--surface-card)); }
+.cx-radar-cell.lv-2 { background: color-mix(in srgb, var(--metric-fast) 70%, var(--surface-card)); }
+.cx-radar-cell.lv-3 { background: color-mix(in srgb, var(--metric-warn) 82%, var(--surface-card)); }
+.cx-radar-cell.lv-4 { background: var(--metric-danger); }
+
+.cx-radar-axis {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-muted);
+  padding-top: 2px;
+}
+
+/* By-Turn Rollup & Cache Anomaly Diagnosis */
+.cx-turn-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.cx-turn-card {
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--surface-card);
+  overflow: hidden;
+}
+
+.cx-turn-head {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 11px;
+  cursor: pointer;
+  transition: background-color 110ms ease;
+}
+
+.cx-turn-head:hover {
+  background: var(--surface-hover);
+}
+
+.cx-turn-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cx-turn-prompt {
+  font-weight: 500;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
+
+.cx-turn-body {
+  border-top: 1px solid var(--border-hairline);
+  background: var(--surface-panel);
+  padding: 6px 8px;
+  overflow-x: auto;
+}
+
+.cx-anomaly-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--metric-warn) 40%, var(--border-hairline));
+  background: var(--metric-warn-soft);
+  font-size: calc(11.5px * var(--ui-font-scale));
+  color: var(--text-primary);
+}
+
+.cx-cause-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 5px;
+  margin-left: 4px;
+  border-radius: 4px;
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--metric-warn-soft);
+  color: var(--metric-warn);
+  vertical-align: middle;
+}
+
+.cx-cause-tag.is-danger {
+  background: var(--metric-danger-soft);
+  color: var(--metric-danger);
+}
+
+.cx-cause-tag.is-info {
+  background: var(--accent-soft);
+  color: var(--accent-primary);
+}
+
+/* FTS5 Session Search Drawer */
+.cx-fts-drawer {
+  padding: 6px 14px 10px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.cx-fts-results {
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.cx-fts-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-card);
+  border: 1px solid var(--border-hairline);
+  cursor: pointer;
+}
+
+.cx-fts-item:hover {
+  border-color: var(--accent-border);
+}
+
+.cx-fts-snippet {
+  font-size: calc(11px * var(--ui-font-scale));
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Shareable Card Export Modal */
+.cx-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 2147482990;
+  background: rgba(9, 12, 18, 0.56);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  pointer-events: auto;
+}
+
+.cx-modal-box {
+  width: min(720px, calc(100vw - 32px));
+  max-height: calc(100vh - 36px);
+  overflow-y: auto;
+  background: var(--surface-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-overlay);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  color: var(--text-primary);
+}
+
+.cx-share-preview {
+  width: 100%;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-bg);
+}
+
+.cx-share-preview svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+/* Settings Advanced Controls: Threshold Grid, Presets, KPI Span Chips */
+.cx-threshold-table {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cx-threshold-row {
+  display: grid;
+  grid-template-columns: 76px 1fr 1fr auto;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  font-size: calc(11.5px * var(--ui-font-scale));
+}
+
+.cx-num-input {
+  width: 56px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-card);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  text-align: right;
+  outline: none;
+}
+
+.cx-num-input:focus { border-color: var(--accent-primary); }
+
+.cx-color-input {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--border-hairline);
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.cx-kpi-chip-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.cx-span-pill {
+  height: 22px;
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.cx-span-pill.is-2x {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-primary);
+  font-weight: 600;
+}
+
+.cx-preset-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cx-preset-del {
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 99px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0;
+  font-size: 11px;
+  line-height: 1;
+}
+
+.cx-preset-del:hover {
+  background: var(--metric-danger-soft);
+  color: var(--metric-danger);
+}
+
+.cx-preview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px dashed var(--border-hairline);
 }
 
 /* Calendar Heatmap */

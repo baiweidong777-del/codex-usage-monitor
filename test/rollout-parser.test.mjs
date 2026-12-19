@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, appendFileSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, appendFileSync, writeFileSync, rmSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { normalizeFsPath } from '../src/backend/codex-paths.mjs';
@@ -265,4 +265,30 @@ test('RolloutParserCache incrementally parses appended JSONL lines without re-re
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('RolloutParserCache expires a cached running turn when its log stops changing', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-monitor-active-turn-'));
+  const file = join(dir, 'rollout.jsonl');
+  t.after(() => {
+    rmSync(file, { force: true });
+    rmdirSync(dir);
+  });
+  const cache = new RolloutParserCache();
+  const started = Date.now();
+  writeFileSync(file, JSON.stringify({
+    timestamp: new Date(started).toISOString(),
+    type: 'event_msg',
+    payload: { type: 'task_started', turn_id: 'review-turn' },
+  }) + '\n');
+
+  const first = cache.parseFile(file);
+  assert.equal(first.isRunning, true);
+  const clock = t.mock.method(Date, 'now', () => first.mtimeMs + 89_999);
+  assert.equal(cache.parseFile(file), first);
+  clock.mock.mockImplementation(() => first.mtimeMs + 90_000);
+  const expired = cache.parseFile(file);
+  assert.equal(expired.isRunning, false);
+  assert.equal(expired.activePhase, 'idle');
+  assert.equal(cache.parseFile(file), expired);
 });

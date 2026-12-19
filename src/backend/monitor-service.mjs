@@ -3,7 +3,7 @@
  * telemetry building, CDP Desktop overlay injection, and standalone loopback HTTP server.
  */
 
-import { DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, PLUGIN_VERSION } from '../shared/constants.mjs';
+import { BUILTIN_LAYOUT_PRESETS, DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, PLUGIN_VERSION } from '../shared/constants.mjs';
 import { resolveCodexHome } from './codex-paths.mjs';
 import { CodexScanner } from './codex-scanner.mjs';
 import { resolveDataDir, SettingsStore } from './config.mjs';
@@ -11,6 +11,7 @@ import { releaseDaemonLease, terminateStaleDaemon, writeDaemonLease } from './da
 import { exportMarkdownReport, exportStepsCsv } from './exporter.mjs';
 import { PricingCatalog } from './pricing.mjs';
 import { MonitorHttpServer } from './server.mjs';
+import { SessionSearchIndex } from './session-search.mjs';
 import { buildTelemetrySnapshot } from './telemetry-builder.mjs';
 import { CodexWindowBridge } from './window-bridge.mjs';
 import { loadUiBundle } from '../ui/bundle.mjs';
@@ -53,6 +54,9 @@ export class CodexMonitorService {
     this.selectedSessionId = '';
     this.analyticsRange = '7d';
     this.latestSnapshot = null;
+    this.lastScanResult = null;
+    this.skippedCacheStepTsMs = 0;
+    this.searchIndex = new SessionSearchIndex({ dataDir });
     this.lastPushedSig = '';
     this.lastPushAtMs = 0;
     this.lastIdleScanAtMs = 0;
@@ -201,6 +205,10 @@ export class CodexMonitorService {
       await this.bridge.pollHostState();
     }
     const scanResult = this.scanner.scan({ maxHistoryRollouts });
+    this.lastScanResult = scanResult;
+    try {
+      this.searchIndex?.sync(scanResult.sessions);
+    } catch {}
     const snapshot = buildTelemetrySnapshot({
       scanResult,
       pricingCatalog: this.pricingCatalog,
@@ -209,6 +217,7 @@ export class CodexMonitorService {
       analyticsRange: this.analyticsRange,
       hostState: this.bridge.hostState,
       bridgeStatus: this.bridge.getStatus(),
+      skippedCacheStepTsMs: this.skippedCacheStepTsMs,
     });
     this.latestSnapshot = snapshot;
 
@@ -256,6 +265,63 @@ export class CodexMonitorService {
       case 'importSettings': {
         const next = this.settingsStore.replace(payload?.settings || payload);
         if (next && this.started) this.#schedulePoll();
+        return this.refreshAndPush({ forcePush: true });
+      }
+      case 'searchSessions': {
+        if (!this.lastScanResult) {
+          await this.refreshAndPush({ maxHistoryRollouts: 160 });
+        }
+        const query = String(payload?.query || '');
+        const limit = Number(payload?.limit || 25);
+        return { query, items: this.searchIndex ? this.searchIndex.search(query, { limit }) : [] };
+      }
+      case 'skipPromptCacheCycle': {
+        this.skippedCacheStepTsMs = Number(payload?.lastStepAtMs || Date.now());
+        return this.refreshAndPush({ forcePush: true });
+      }
+      case 'applyPreset': {
+        const presetId = String(payload?.id || '').trim();
+        const cur = this.settingsStore.get();
+        const found =
+          BUILTIN_LAYOUT_PRESETS.find((p) => p.id === presetId) ||
+          (cur.layoutPresets || []).find((p) => p.id === presetId);
+        if (!found) throw new Error(`Preset not found: ${presetId}`);
+        this.settingsStore.update({ ...found.patch, activePresetId: found.id });
+        return this.refreshAndPush({ forcePush: true });
+      }
+      case 'savePreset': {
+        const name = String(payload?.name || '').trim().slice(0, 32);
+        if (!name) throw new Error('Preset name is required');
+        const cur = this.settingsStore.get();
+        const id = `custom-${Date.now().toString(36)}`;
+        const patch = {
+          mountMode: cur.mountMode,
+          capsuleSlots: cur.capsuleSlots,
+          composerSlots: cur.composerSlots,
+          overviewMetrics: cur.overviewMetrics,
+          kpiSpans: cur.kpiSpans,
+          contextLegendLayout: cur.contextLegendLayout,
+          contextHideZero: cur.contextHideZero,
+          contextShowPercent: cur.contextShowPercent,
+          quotaPaceMarker: cur.quotaPaceMarker,
+          showTimeColumn: cur.showTimeColumn,
+          stepIndexCompact: cur.stepIndexCompact,
+          stepTimeCompact: cur.stepTimeCompact,
+          analyticsModules: cur.analyticsModules,
+          thresholdRules: cur.thresholdRules,
+        };
+        const nextPresets = [...(cur.layoutPresets || []), { id, name, savedAtMs: Date.now(), patch }].slice(-8);
+        this.settingsStore.update({ layoutPresets: nextPresets, activePresetId: id });
+        return this.refreshAndPush({ forcePush: true });
+      }
+      case 'deletePreset': {
+        const presetId = String(payload?.id || '').trim();
+        const cur = this.settingsStore.get();
+        const nextPresets = (cur.layoutPresets || []).filter((p) => p.id !== presetId);
+        this.settingsStore.update({
+          layoutPresets: nextPresets,
+          activePresetId: cur.activePresetId === presetId ? '' : cur.activePresetId,
+        });
         return this.refreshAndPush({ forcePush: true });
       }
       case 'resetSettings': {
@@ -309,6 +375,7 @@ export class CodexMonitorService {
     if (this.httpServer) {
       await this.httpServer.stop();
     }
+    this.searchIndex?.close();
     this.#releaseSingleInstance();
   }
 }

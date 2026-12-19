@@ -182,6 +182,14 @@ export class MonitorHttpServer {
       return;
     }
 
+    if (req.method === 'GET' && pathname === '/api/search') {
+      const q = url.searchParams.get('q') || '';
+      const limit = Number(url.searchParams.get('limit') || 25);
+      const data = await this.onAction('searchSessions', { query: q, limit });
+      sendJson(res, 200, { ok: true, data });
+      return;
+    }
+
     if (req.method === 'GET' && pathname === '/api/export') {
       const format = url.searchParams.get('format') || 'md';
       const exported = await this.onAction('exportReport', { format });

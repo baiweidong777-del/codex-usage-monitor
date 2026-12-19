@@ -1,10 +1,24 @@
 /**
- * @fileoverview Pure formatting helpers for tokens, speed, latency, cost, percentages, and durations.
+ * @fileoverview Pure formatting helpers for tokens (SI & CJK 万/亿), speed, latency, cost, percentages, and durations.
  */
 
-export function formatTokens(n) {
+export function resolveTokenUnitMode(unitMode = 'si', language = 'zh-CN') {
+  if (unitMode === 'cjk') return 'cjk';
+  if (unitMode === 'auto') return language === 'zh-CN' ? 'cjk' : 'si';
+  return 'si';
+}
+
+export function formatTokens(n, unitMode = 'si', language = 'zh-CN') {
   const num = Number(n);
   if (!Number.isFinite(num) || num < 0) return '0';
+  const mode = resolveTokenUnitMode(unitMode, language);
+  if (mode === 'cjk') {
+    if (num >= 100_000_000) return `${(num / 100_000_000).toFixed(2)}亿`;
+    if (num >= 10_000_000) return `${(num / 10_000).toFixed(0)}万`;
+    if (num >= 1_000_000) return `${(num / 10_000).toFixed(1)}万`;
+    if (num >= 10_000) return `${(num / 10_000).toFixed(2)}万`;
+    return String(Math.round(num));
+  }
   if (num >= 1_000_000_000) return `${(num / 1_000_000_000).toFixed(2)}B`;
   if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
   if (num >= 10_000) return `${(num / 1_000).toFixed(1)}K`;
@@ -47,6 +61,15 @@ export function formatPercent(ratio, digits = 0) {
   return `${pct.toFixed(digits)}%`;
 }
 
+export function formatCacheHitPct(ratio) {
+  const num = Number(ratio);
+  if (!Number.isFinite(num) || num <= 0) return '0%';
+  const pct = Math.min(100, Math.max(0, num * 100));
+  if (pct >= 99.95) return '100%';
+  if (pct < 0.05) return '0%';
+  return `${pct.toFixed(1)}%`;
+}
+
 export function formatCost(usd, { currency = 'USD', fxUsdToCny = 7.25 } = {}) {
   const num = Number(usd);
   if (!Number.isFinite(num) || num < 0) return '待定';
@@ -85,10 +108,11 @@ export function formatRelativeTime(tsMs, nowMs = Date.now()) {
   return `${Math.floor(diff / 86400)}天前`;
 }
 
-export function formatTimeHms(tsMs) {
+export function formatTimeHms(tsMs, compact = false) {
   const num = Number(tsMs);
-  if (!Number.isFinite(num) || num <= 0) return '--:--:--';
+  if (!Number.isFinite(num) || num <= 0) return compact ? '--:--' : '--:--:--';
   const d = new Date(num);
   const pad = (v) => String(v).padStart(2, '0');
+  if (compact) return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
