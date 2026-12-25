@@ -1,15 +1,309 @@
 /**
- * @fileoverview Historical usage analytics aggregator:
- * - Multi-window summary & smooth hourly/daily trend series
+ * @fileoverview Historical usage analytics aggregator with v1.5.1 performance engine:
+ * - Zero-strong-reference cold history freezing & O(1) window boundary skipping
+ * - Isolated multi-range cache & memoized empirical quota burn-rate calibration
+ * - Multi-window summary, smooth hourly/daily trend series & 24h per-model congestion radar
  * - 12-month stacked breakdown (uncached input / cached / reasoning / text)
  * - 98-day (14-week) daily calendar heatmap
  * - 3-in-1 rankings (Models / Projects / Sessions) + Client Source breakdown
- * - 5-hour & Weekly quota cycle consumption calculator
  */
 
 const DAY_MS = 24 * 3600 * 1000;
+const COLD_SETTLE_MS = 60_000;
 
 export const ANALYTICS_RANGES = Object.freeze(['today', '1d', '7d', '14d', '30d', 'all']);
+
+function buildFrozenSessionDigest(sess) {
+  const steps = sess?.parsed?.steps;
+  if (!Array.isArray(steps) || steps.length === 0) return null;
+
+  let minStepTsMs = Infinity;
+  let maxStepTsMs = 0;
+  let inputTokens = 0;
+  let cachedInputTokens = 0;
+  let outputTokens = 0;
+  let reasoningTokens = 0;
+  let textTokens = 0;
+  let totalTokens = 0;
+  let costUsd = 0;
+  let cacheSavedUsd = 0;
+  let tpsWeightedOut = 0;
+  let tpsWeightedMs = 0;
+  let ttftSum = 0;
+  let ttftCount = 0;
+
+  const monthlyMap = new Map();
+  const dailyMap = new Map();
+  const modelMap = new Map();
+
+  for (let i = 0; i < steps.length; i += 1) {
+    const s = steps[i];
+    const ts = Number(s.timestampMs || 0);
+    if (ts < minStepTsMs) minStepTsMs = ts;
+    if (ts > maxStepTsMs) maxStepTsMs = ts;
+
+    const uIn = s.uncachedInputTokens ?? Math.max(0, s.inputTokens - s.cachedInputTokens);
+    const cUsd = s.costKnown && s.costUsd != null ? s.costUsd : 0;
+
+    inputTokens += s.inputTokens;
+    cachedInputTokens += s.cachedInputTokens;
+    outputTokens += s.outputTokens;
+    reasoningTokens += s.reasoningTokens;
+    textTokens += s.textTokens;
+    totalTokens += s.totalTokens;
+    costUsd += cUsd;
+    cacheSavedUsd += s.cacheSavedUsd || 0;
+
+    if (!s.isCompaction) {
+      if (s.tps != null && s.tps > 0 && s.genDurationMs > 0 && s.outputTokens > 0) {
+        tpsWeightedOut += s.outputTokens;
+        tpsWeightedMs += s.genDurationMs;
+      }
+      if (s.ttftMs != null && s.ttftMs >= 0) {
+        ttftSum += s.ttftMs;
+        ttftCount += 1;
+      }
+    }
+
+    const stepDate = new Date(ts);
+    const mKey = formatMonthKey(stepDate);
+    let mb = monthlyMap.get(mKey);
+    if (!mb) {
+      mb = { uncachedInput: 0, cachedInput: 0, reasoning: 0, text: 0, totalTokens: 0, costUsd: 0, steps: 0 };
+      monthlyMap.set(mKey, mb);
+    }
+    mb.uncachedInput += uIn;
+    mb.cachedInput += s.cachedInputTokens;
+    mb.reasoning += s.reasoningTokens;
+    mb.text += s.textTokens;
+    mb.totalTokens += s.totalTokens;
+    mb.costUsd += cUsd;
+    mb.steps += 1;
+
+    const dKey = formatDateKey(stepDate);
+    let db = dailyMap.get(dKey);
+    if (!db) {
+      const dayLabel = `${stepDate.getMonth() + 1}/${stepDate.getDate()}`;
+      db = { key: dKey, label: dayLabel, tsMs: new Date(stepDate.getFullYear(), stepDate.getMonth(), stepDate.getDate()).getTime(), totalTokens: 0, outputTokens: 0, costUsd: 0, steps: 0 };
+      dailyMap.set(dKey, db);
+    }
+    db.totalTokens += s.totalTokens;
+    db.outputTokens += s.outputTokens;
+    db.costUsd += cUsd;
+    db.steps += 1;
+
+    const modKey = s.model || 'unknown';
+    let me = modelMap.get(modKey);
+    if (!me) {
+      me = {
+        id: modKey,
+        steps: 0,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        textTokens: 0,
+        totalTokens: 0,
+        costUsd: 0,
+        tpsWeightedOut: 0,
+        tpsWeightedMs: 0,
+        ttftSum: 0,
+        ttftCount: 0,
+        hourTtft: null,
+      };
+      modelMap.set(modKey, me);
+    }
+    me.steps += 1;
+    me.inputTokens += s.inputTokens;
+    me.cachedInputTokens += s.cachedInputTokens;
+    me.outputTokens += s.outputTokens;
+    me.reasoningTokens += s.reasoningTokens;
+    me.textTokens += s.textTokens;
+    me.totalTokens += s.totalTokens;
+    me.costUsd += cUsd;
+    if (!s.isCompaction && s.tps != null && s.genDurationMs > 0 && s.outputTokens > 0) {
+      me.tpsWeightedOut += s.outputTokens;
+      me.tpsWeightedMs += s.genDurationMs;
+    }
+    if (!s.isCompaction && s.ttftMs != null) {
+      me.ttftSum += s.ttftMs;
+      me.ttftCount += 1;
+      if (!me.hourTtft) me.hourTtft = new Map();
+      const h = stepDate.getHours();
+      let hb = me.hourTtft.get(h);
+      if (!hb) {
+        hb = { hour: h, ttftList: [], steps: 0, slowCount: 0 };
+        me.hourTtft.set(h, hb);
+      }
+      hb.ttftList.push(s.ttftMs);
+      hb.steps += 1;
+      if (s.ttftMs >= 8000) hb.slowCount += 1;
+    }
+  }
+
+  // Convert Maps to compact arrays (zero references to original session/steps objects)
+  const models = [...modelMap.values()].map((m) => ({
+    ...m,
+    hourTtft: m.hourTtft ? [...m.hourTtft.values()] : [],
+  }));
+
+  return {
+    sessionId: String(sess.id),
+    minStepTsMs: Number.isFinite(minStepTsMs) ? minStepTsMs : 0,
+    maxStepTsMs,
+    stepCount: steps.length,
+    totals: {
+      inputTokens,
+      cachedInputTokens,
+      outputTokens,
+      reasoningTokens,
+      textTokens,
+      totalTokens,
+      costUsd,
+      cacheSavedUsd,
+      tpsWeightedOut,
+      tpsWeightedMs,
+      ttftSum,
+      ttftCount,
+    },
+    monthlyBuckets: [...monthlyMap.entries()],
+    dailyCells: [...dailyMap.values()],
+    models,
+  };
+}
+
+export class AnalyticsCache {
+  constructor({ maxRangeEntries = 12 } = {}) {
+    this.maxRangeEntries = maxRangeEntries;
+    this.frozenBySession = new Map(); // sessionId -> { sig, digest }
+    this.rangeResults = new Map(); // cacheKey -> result
+    this.quotaMemo = { key: '', value: null };
+    this.stats = {
+      rangeHits: 0,
+      rangeMisses: 0,
+      quotaHits: 0,
+      quotaMisses: 0,
+      frozenFoldHits: 0,
+      boundarySkipHits: 0,
+    };
+  }
+
+  getOrFreeze(sess, nowMs) {
+    const steps = sess?.parsed?.steps;
+    if (!Array.isArray(steps) || steps.length === 0) return null;
+    const lastTs = Number(steps[steps.length - 1]?.timestampMs || 0);
+    const sig = `${steps.length}:${sess.updatedAtMs || 0}:${lastTs}`;
+    const existing = this.frozenBySession.get(sess.id);
+    if (existing && existing.sig === sig) {
+      return existing.digest;
+    }
+    // Freeze once session is idle and settled (> 60s old)
+    if (!sess.isRunning && nowMs - Math.max(sess.updatedAtMs || 0, lastTs) >= COLD_SETTLE_MS) {
+      const digest = buildFrozenSessionDigest(sess);
+      if (digest) {
+        this.frozenBySession.set(sess.id, { sig, digest });
+        return digest;
+      }
+    }
+    return null;
+  }
+
+  pruneStaleSessions(activeIds) {
+    if (this.frozenBySession.size <= activeIds.size + 32) return;
+    for (const id of this.frozenBySession.keys()) {
+      if (!activeIds.has(id)) this.frozenBySession.delete(id);
+    }
+  }
+
+  computeSessionsFingerprint(sessions) {
+    let totalSteps = 0;
+    let maxUpdated = 0;
+    let activeCount = 0;
+    let hash = 2166136261;
+    for (let i = 0; i < sessions.length; i += 1) {
+      const s = sessions[i];
+      const sc = s.parsed?.stepCount || s.parsed?.steps?.length || 0;
+      const upd = Number(s.updatedAtMs || 0);
+      totalSteps += sc;
+      if (upd > maxUpdated) maxUpdated = upd;
+      if (s.isRunning) activeCount += 1;
+      const mix = ((sc * 31) ^ (upd & 0xfffffff) ^ (s.isRunning ? 1 : 0)) >>> 0;
+      hash = Math.imul(hash ^ mix, 16777619) >>> 0;
+    }
+    return `${sessions.length}:${totalSteps}:${maxUpdated}:${activeCount}:${hash}`;
+  }
+
+  getCachedRange(key) {
+    const hit = this.rangeResults.get(key);
+    if (!hit) {
+      this.stats.rangeMisses += 1;
+      return null;
+    }
+    // LRU touch
+    this.rangeResults.delete(key);
+    this.rangeResults.set(key, hit);
+    this.stats.rangeHits += 1;
+    return hit;
+  }
+
+  setCachedRange(key, value) {
+    if (this.rangeResults.has(key)) this.rangeResults.delete(key);
+    this.rangeResults.set(key, value);
+    while (this.rangeResults.size > this.maxRangeEntries) {
+      const oldest = this.rangeResults.keys().next().value;
+      this.rangeResults.delete(oldest);
+    }
+  }
+
+  getQuotaRateEstimate(sessions, rateLimits, cycleStats, opts = {}) {
+    let evCount = 0;
+    let lastEvTs = 0;
+    let stepTotal = 0;
+    for (const sess of sessions || []) {
+      const evs = sess.parsed?.rateLimitEvents;
+      if (Array.isArray(evs) && evs.length) {
+        evCount += evs.length;
+        const t = Number(evs[evs.length - 1]?.tsMs || 0);
+        if (t > lastEvTs) lastEvTs = t;
+      }
+      stepTotal += sess.parsed?.steps?.length || 0;
+    }
+    const fmtKey = JSON.stringify(opts.modelFmtOpts || opts.modelNaming || 'short');
+    const key = [
+      evCount,
+      lastEvTs,
+      stepTotal,
+      rateLimits?.primary?.usedPercent ?? '',
+      rateLimits?.secondary?.usedPercent ?? '',
+      cycleStats?.primary5h?.steps ?? 0,
+      cycleStats?.weekly?.steps ?? 0,
+      fmtKey,
+    ].join('|');
+
+    if (this.quotaMemo.key === key && this.quotaMemo.value) {
+      this.stats.quotaHits += 1;
+      return this.quotaMemo.value;
+    }
+    this.stats.quotaMisses += 1;
+    const value = buildQuotaRateEstimate(sessions, rateLimits, cycleStats, opts);
+    this.quotaMemo = { key, value };
+    return value;
+  }
+
+  clear() {
+    this.frozenBySession.clear();
+    this.rangeResults.clear();
+    this.quotaMemo = { key: '', value: null };
+  }
+
+  getStats() {
+    return {
+      frozenSessions: this.frozenBySession.size,
+      cachedRanges: this.rangeResults.size,
+      ...this.stats,
+    };
+  }
+}
 
 export function resolveRangeWindow(range, nowMs = Date.now()) {
   const r = ANALYTICS_RANGES.includes(range) ? range : '7d';
@@ -397,6 +691,7 @@ export function buildAnalytics(sessions, {
   modelNaming = 'short',
   modelFmtOpts = null,
   visibleModules = null,
+  cache = null,
 } = {}) {
   const win = resolveRangeWindow(range, nowMs);
   const modSet = Array.isArray(visibleModules) ? new Set(visibleModules) : null;
@@ -404,6 +699,21 @@ export function buildAnalytics(sessions, {
   const needMonthly = !modSet || modSet.has('monthly');
   const needRankings = !modSet || modSet.has('rankings');
   const needSources = !modSet || modSet.has('sources');
+
+  // Multi-range isolated cache lookup (avoids recomputing unchanged ranges when toggling 7d/30d/all)
+  let rangeCacheKey = '';
+  if (cache && typeof cache.getCachedRange === 'function') {
+    const nowDateTmp = new Date(nowMs);
+    const timeQuantum = win.bucketMode === 'hour'
+      ? `${formatDateKey(nowDateTmp)}T${nowDateTmp.getHours()}`
+      : formatDateKey(nowDateTmp);
+    const modKey = modSet ? [...modSet].sort().join(',') : '*';
+    const fmtKey = JSON.stringify(modelFmtOpts || modelNaming || 'short');
+    const sessFp = cache.computeSessionsFingerprint(sessions);
+    rangeCacheKey = `${win.range}|${timeQuantum}|${modKey}|${fmtKey}|${sessFp}`;
+    const cachedRes = cache.getCachedRange(rangeCacheKey);
+    if (cachedRes) return cachedRes;
+  }
 
   const congestionByModel = new Map();
 
@@ -480,29 +790,194 @@ export function buildAnalytics(sessions, {
     }
   }
 
+  const seenSessionIds = cache ? new Set() : null;
+
   for (const sess of sessions) {
+    if (seenSessionIds && sess?.id) seenSessionIds.add(sess.id);
     const steps = sess.parsed?.steps;
     if (!Array.isArray(steps) || steps.length === 0) continue;
 
-    for (const s of steps) {
-      // Populate global 12-month & 98-day calendar views regardless of short window
-      const stepDate = new Date(s.timestampMs);
-      const mBucket = monthlyMap.get(formatMonthKey(stepDate));
-      if (mBucket) {
-        mBucket.uncachedInput += s.uncachedInputTokens ?? Math.max(0, s.inputTokens - s.cachedInputTokens);
-        mBucket.cachedInput += s.cachedInputTokens;
-        mBucket.reasoning += s.reasoningTokens;
-        mBucket.text += s.textTokens;
-        mBucket.totalTokens += s.totalTokens;
-        if (s.costKnown && s.costUsd != null) mBucket.costUsd += s.costUsd;
-        mBucket.steps += 1;
+    // Fast-path: use frozen zero-strong-reference cold session digest when available
+    const digest = cache && typeof cache.getOrFreeze === 'function' ? cache.getOrFreeze(sess, nowMs) : null;
+    if (digest) {
+      // 1) Merge compact monthly & heatmap buckets in O(active days) instead of O(steps)
+      for (const [mKey, mb] of digest.monthlyBuckets) {
+        const dst = monthlyMap.get(mKey);
+        if (dst) {
+          dst.uncachedInput += mb.uncachedInput;
+          dst.cachedInput += mb.cachedInput;
+          dst.reasoning += mb.reasoning;
+          dst.text += mb.text;
+          dst.totalTokens += mb.totalTokens;
+          dst.costUsd += mb.costUsd;
+          dst.steps += mb.steps;
+        }
+      }
+      for (const dc of digest.dailyCells) {
+        const hCell = heatmapMap.get(dc.key);
+        if (hCell) {
+          hCell.totalTokens += dc.totalTokens;
+          hCell.costUsd += dc.costUsd;
+          hCell.steps += dc.steps;
+        }
       }
 
-      const hCell = heatmapMap.get(formatDateKey(stepDate));
-      if (hCell) {
-        hCell.totalTokens += s.totalTokens;
-        if (s.costKnown && s.costUsd != null) hCell.costUsd += s.costUsd;
-        hCell.steps += 1;
+      // 2) O(1) window boundary pruning: completely outside active range
+      if (digest.maxStepTsMs < win.startMs || digest.minStepTsMs > win.endMs + 60_000) {
+        cache.stats.boundarySkipHits += 1;
+        continue;
+      }
+
+      // 3) O(models + days) whole-session fold when cold session lies completely inside a daily window
+      if (win.bucketMode === 'day' && digest.minStepTsMs >= win.startMs && digest.maxStepTsMs <= win.endMs + 60_000) {
+        cache.stats.frozenFoldHits += 1;
+        const dt = digest.totals;
+        activeSessionIds.add(sess.id);
+        stepCount += digest.stepCount;
+        inputTokens += dt.inputTokens;
+        cachedInputTokens += dt.cachedInputTokens;
+        outputTokens += dt.outputTokens;
+        reasoningTokens += dt.reasoningTokens;
+        textTokens += dt.textTokens;
+        totalTokens += dt.totalTokens;
+        costUsd += dt.costUsd;
+        cacheSavedUsd += dt.cacheSavedUsd;
+        tpsWeightedOut += dt.tpsWeightedOut;
+        tpsWeightedMs += dt.tpsWeightedMs;
+        ttftSum += dt.ttftSum;
+        ttftCount += dt.ttftCount;
+
+        for (const dc of digest.dailyCells) {
+          let b = buckets.get(dc.key);
+          if (!b) {
+            b = { key: dc.key, label: dc.label, tsMs: dc.tsMs, totalTokens: 0, outputTokens: 0, costUsd: 0, steps: 0 };
+            buckets.set(dc.key, b);
+          }
+          b.totalTokens += dc.totalTokens;
+          b.outputTokens += dc.outputTokens;
+          b.costUsd += dc.costUsd;
+          b.steps += dc.steps;
+        }
+
+        for (const dm of digest.models) {
+          let mEntry = byModel.get(dm.id);
+          if (!mEntry) {
+            mEntry = {
+              id: dm.id,
+              label: pricingCatalog
+                ? pricingCatalog.formatModelName(dm.id, { naming: modelNaming, ...(modelFmtOpts || {}), modelsCache })
+                : dm.id,
+              steps: 0,
+              inputTokens: 0,
+              cachedInputTokens: 0,
+              outputTokens: 0,
+              reasoningTokens: 0,
+              textTokens: 0,
+              totalTokens: 0,
+              costUsd: 0,
+              tpsWeightedOut: 0,
+              tpsWeightedMs: 0,
+              ttftSum: 0,
+              ttftCount: 0,
+            };
+            byModel.set(dm.id, mEntry);
+          }
+          mEntry.steps += dm.steps;
+          mEntry.inputTokens += dm.inputTokens;
+          mEntry.cachedInputTokens += dm.cachedInputTokens;
+          mEntry.outputTokens += dm.outputTokens;
+          mEntry.reasoningTokens += dm.reasoningTokens;
+          mEntry.textTokens += dm.textTokens;
+          mEntry.totalTokens += dm.totalTokens;
+          mEntry.costUsd += dm.costUsd;
+          mEntry.tpsWeightedOut += dm.tpsWeightedOut;
+          mEntry.tpsWeightedMs += dm.tpsWeightedMs;
+          mEntry.ttftSum += dm.ttftSum;
+          mEntry.ttftCount += dm.ttftCount;
+
+          if (needCongestion && dm.hourTtft.length > 0) {
+            let cMod = congestionByModel.get(dm.id);
+            if (!cMod) {
+              cMod = {
+                id: dm.id,
+                label: mEntry.label,
+                allTtft: [],
+                hours: Array.from({ length: 24 }, (_, h) => ({ hour: h, ttftList: [], steps: 0, slowCount: 0 })),
+              };
+              congestionByModel.set(dm.id, cMod);
+            }
+            for (const hb of dm.hourTtft) {
+              const target = cMod.hours[hb.hour];
+              for (let k = 0; k < hb.ttftList.length; k += 1) {
+                const tv = hb.ttftList[k];
+                cMod.allTtft.push(tv);
+                target.ttftList.push(tv);
+              }
+              target.steps += hb.steps;
+              target.slowCount += hb.slowCount;
+            }
+          }
+        }
+
+        const pKey = sess.projectName || '未归类工作区';
+        let pEntry = byProject.get(pKey);
+        if (!pEntry) {
+          pEntry = { id: pKey, label: pKey, cwd: sess.cwd || '', sessions: new Set(), steps: 0, totalTokens: 0, outputTokens: 0, costUsd: 0 };
+          byProject.set(pKey, pEntry);
+        }
+        pEntry.sessions.add(sess.id);
+        pEntry.steps += digest.stepCount;
+        pEntry.totalTokens += dt.totalTokens;
+        pEntry.outputTokens += dt.outputTokens;
+        pEntry.costUsd += dt.costUsd;
+
+        bySession.set(sess.id, {
+          id: sess.id,
+          label: sess.title,
+          projectName: sess.projectName,
+          model: sess.currentModel,
+          steps: digest.stepCount,
+          totalTokens: dt.totalTokens,
+          outputTokens: dt.outputTokens,
+          costUsd: dt.costUsd,
+          updatedAtMs: sess.updatedAtMs,
+        });
+
+        const srcKey = sess.sourceLabel || 'Codex';
+        let srcEntry = bySource.get(srcKey);
+        if (!srcEntry) {
+          srcEntry = { id: srcKey, label: srcKey, steps: 0, totalTokens: 0, outputTokens: 0, costUsd: 0 };
+          bySource.set(srcKey, srcEntry);
+        }
+        srcEntry.steps += digest.stepCount;
+        srcEntry.totalTokens += dt.totalTokens;
+        srcEntry.outputTokens += dt.outputTokens;
+        srcEntry.costUsd += dt.costUsd;
+        continue;
+      }
+    }
+
+    for (const s of steps) {
+      // Populate global 12-month & 98-day calendar views (skip if already folded from frozen digest)
+      if (!digest) {
+        const stepDate = new Date(s.timestampMs);
+        const mBucket = monthlyMap.get(formatMonthKey(stepDate));
+        if (mBucket) {
+          mBucket.uncachedInput += s.uncachedInputTokens ?? Math.max(0, s.inputTokens - s.cachedInputTokens);
+          mBucket.cachedInput += s.cachedInputTokens;
+          mBucket.reasoning += s.reasoningTokens;
+          mBucket.text += s.textTokens;
+          mBucket.totalTokens += s.totalTokens;
+          if (s.costKnown && s.costUsd != null) mBucket.costUsd += s.costUsd;
+          mBucket.steps += 1;
+        }
+
+        const hCell = heatmapMap.get(formatDateKey(stepDate));
+        if (hCell) {
+          hCell.totalTokens += s.totalTokens;
+          if (s.costKnown && s.costUsd != null) hCell.costUsd += s.costUsd;
+          hCell.steps += 1;
+        }
       }
 
       if (s.timestampMs < win.startMs || s.timestampMs > win.endMs + 60_000) continue;
@@ -770,7 +1245,11 @@ export function buildAnalytics(sessions, {
     };
   }
 
-  return {
+  if (cache && seenSessionIds) {
+    cache.pruneStaleSessions(seenSessionIds);
+  }
+
+  const result = {
     range: win.range,
     bucketMode: win.bucketMode,
     summary: {
@@ -798,4 +1277,9 @@ export function buildAnalytics(sessions, {
     sessions: needRankings ? topSessions : [],
     sources,
   };
+
+  if (cache && rangeCacheKey) {
+    cache.setCachedRange(rangeCacheKey, result);
+  }
+  return result;
 }

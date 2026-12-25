@@ -46,24 +46,66 @@ function classifySource(sourceRaw, originatorRaw) {
   return { kind: 'other', label: s || orig || 'Codex', isSubagent: false, subagentRole: '' };
 }
 
-function walkRolloutFiles(rootDir, acc = []) {
+function statDbWithWal(dbPath) {
+  if (!existsSync(dbPath)) return '';
+  try {
+    const mainSt = statSync(dbPath);
+    let sig = `${mainSt.mtimeMs}:${mainSt.size}`;
+    const walPath = `${dbPath}-wal`;
+    if (existsSync(walPath)) {
+      const walSt = statSync(walPath);
+      sig += `|${walSt.mtimeMs}:${walSt.size}`;
+    }
+    return sig;
+  } catch {
+    return '';
+  }
+}
+
+function walkRolloutFiles(rootDir, acc = [], dirCache = null, nowMs = Date.now()) {
   if (!rootDir || !existsSync(rootDir)) return acc;
+  let dirMtimeMs = 0;
+  try {
+    dirMtimeMs = statSync(rootDir).mtimeMs;
+  } catch {
+    return acc;
+  }
+
+  // Settled historical directories (> 5 min unchanged) reuse cached listing without readdir/stat
+  const isSettledDir = dirCache && nowMs - dirMtimeMs > 5 * 60_000;
+  if (isSettledDir) {
+    const cached = dirCache.get(rootDir);
+    if (cached && cached.mtimeMs === dirMtimeMs) {
+      for (const f of cached.files) acc.push(f);
+      for (const sub of cached.subdirs) walkRolloutFiles(sub, acc, dirCache, nowMs);
+      return acc;
+    }
+  }
+
   let entries;
   try {
     entries = readdirSync(rootDir, { withFileTypes: true });
   } catch {
     return acc;
   }
+  const localFiles = [];
+  const subdirs = [];
   for (const ent of entries) {
     const full = join(rootDir, ent.name);
     if (ent.isDirectory()) {
-      walkRolloutFiles(full, acc);
+      subdirs.push(full);
+      walkRolloutFiles(full, acc, dirCache, nowMs);
     } else if (ent.name.endsWith('.jsonl')) {
       try {
         const st = statSync(full);
-        acc.push({ filePath: full, mtimeMs: st.mtimeMs, size: st.size });
+        const item = { filePath: full, mtimeMs: st.mtimeMs, size: st.size };
+        localFiles.push(item);
+        acc.push(item);
       } catch {}
     }
+  }
+  if (isSettledDir) {
+    dirCache.set(rootDir, { mtimeMs: dirMtimeMs, files: localFiles, subdirs });
   }
   return acc;
 }
@@ -78,6 +120,9 @@ export class CodexScanner {
       pricingCatalog,
       modelsCache: this.modelsCache,
     });
+    this.dirCache = new Map();
+    this.stateDbMemo = { sig: '', atMs: 0, data: null };
+    this.historyDbMemo = { sig: '', atMs: 0, data: null };
   }
 
   refreshModelsCacheIfStale() {
@@ -88,9 +133,16 @@ export class CodexScanner {
     }
   }
 
-  #readStateDb() {
+  #readStateDb(nowMs = Date.now()) {
     const dbPath = join(this.codexHome, 'state_5.sqlite');
-    if (!existsSync(dbPath)) return null;
+    const sig = statDbWithWal(dbPath);
+    if (!sig) {
+      this.stateDbMemo = { sig: '', atMs: 0, data: null };
+      return null;
+    }
+    if (this.stateDbMemo.data && this.stateDbMemo.sig === sig && nowMs - this.stateDbMemo.atMs < 30_000) {
+      return this.stateDbMemo.data;
+    }
     let db;
     try {
       db = new DatabaseSync(dbPath, { readOnly: true });
@@ -121,7 +173,9 @@ export class CodexScanner {
         }
       } catch {}
 
-      return { threads, projects, parentByChild, childrenByParent };
+      const data = { threads, projects, parentByChild, childrenByParent };
+      this.stateDbMemo = { sig, atMs: nowMs, data };
+      return data;
     } catch {
       return null;
     } finally {
@@ -131,10 +185,17 @@ export class CodexScanner {
     }
   }
 
-  #readActiveTurnsFromHistoryDb() {
+  #readActiveTurnsFromHistoryDb(nowMs = Date.now()) {
     const dbPath = join(this.codexHome, 'thread_history_1.sqlite');
+    const sig = statDbWithWal(dbPath);
+    if (!sig) {
+      this.historyDbMemo = { sig: '', atMs: 0, data: null };
+      return new Map();
+    }
+    if (this.historyDbMemo.data && this.historyDbMemo.sig === sig && nowMs - this.historyDbMemo.atMs < 15_000) {
+      return this.historyDbMemo.data;
+    }
     const activeByThread = new Map();
-    if (!existsSync(dbPath)) return activeByThread;
     let db;
     try {
       db = new DatabaseSync(dbPath, { readOnly: true });
@@ -159,6 +220,7 @@ export class CodexScanner {
           startedAtMs,
         });
       }
+      this.historyDbMemo = { sig, atMs: nowMs, data: activeByThread };
     } catch {
       // Ignore transient lock
     } finally {
@@ -172,8 +234,8 @@ export class CodexScanner {
   scan({ maxHistoryRollouts = 160 } = {}) {
     this.refreshModelsCacheIfStale();
     const nowMs = Date.now();
-    const stateData = this.#readStateDb();
-    const activeTurnsMap = this.#readActiveTurnsFromHistoryDb();
+    const stateData = this.#readStateDb(nowMs);
+    const activeTurnsMap = this.#readActiveTurnsFromHistoryDb(nowMs);
 
     const sessions = [];
     const seenPaths = new Set();
@@ -252,10 +314,10 @@ export class CodexScanner {
         });
       }
     } else {
-      // Fallback when state_5.sqlite is unavailable: scan sessions directory directly
+      // Fallback when state_5.sqlite is unavailable: scan sessions directory with settled dir cache
       const files = [
-        ...walkRolloutFiles(join(this.codexHome, 'sessions')),
-        ...walkRolloutFiles(join(this.codexHome, 'archived_sessions')),
+        ...walkRolloutFiles(join(this.codexHome, 'sessions'), [], this.dirCache, nowMs),
+        ...walkRolloutFiles(join(this.codexHome, 'archived_sessions'), [], this.dirCache, nowMs),
       ].sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, maxHistoryRollouts);
 
       for (const f of files) {

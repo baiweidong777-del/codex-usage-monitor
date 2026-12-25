@@ -26,38 +26,132 @@ function buildModelFmtOpts(settings) {
   };
 }
 
-function pickActiveSession(sessions, { selectedSessionId = '', hostTitle = '', hostThreadId = '' } = {}) {
-  const nonEmpty = sessions.filter((s) => s.parsed && s.parsed.stepCount > 0);
-  const pool = nonEmpty.length > 0 ? nonEmpty : sessions;
-  if (pool.length === 0) return null;
+function isGenericNewChatTitle(title) {
+  const lower = String(title || '').trim().toLowerCase();
+  return !lower || ['codex', 'chatgpt', '新聊天', 'new chat', 'new thread', '新对话'].includes(lower);
+}
 
+function buildPendingNewConversation({ threadId = '', title = '', nowMs = Date.now(), settings = {} } = {}) {
+  const ttlMs = Math.max(60_000, (Number(settings?.promptCacheTtlMinutes) || 5) * 60_000);
+  const warnBeforeMs = Math.max(10_000, (Number(settings?.promptCacheWarnBeforeSec) || 60) * 1000);
+  return {
+    id: threadId || 'pending-new-session',
+    title: title && !isGenericNewChatTitle(title) ? title : '新聊天',
+    projectName: '等待首条消息',
+    cwd: '',
+    sourceKind: 'desktop',
+    sourceLabel: 'Codex 桌面端',
+    isPendingNew: true,
+    isRunning: false,
+    activePhase: 'idle',
+    activeTurnStartedMs: 0,
+    updatedAtMs: nowMs,
+    compactionCount: 0,
+    model: '',
+    effort: '',
+    modelLabel: '新会话',
+    stepCount: 0,
+    latestTps: null,
+    streamTps: null,
+    fullRequestTps: null,
+    avgTps: null,
+    latestTtftMs: null,
+    isFallbackTtft: false,
+    avgTtftMs: null,
+    latestStepCostUsd: null,
+    totalCostKnown: true,
+    totalCostUsd: 0,
+    totalCacheSavedUsd: 0,
+    totalUsage: {
+      inputTokens: 0,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
+      textTokens: 0,
+      totalTokens: 0,
+      cacheHitRate: 0,
+    },
+    context: {
+      usedTokens: 0,
+      limitTokens: 272000,
+      ratio: 0,
+      cachedTokens: 0,
+      uncachedTokens: 0,
+      cacheHitRate: 0,
+      channels: [],
+    },
+    promptCacheState: {
+      status: 'idle',
+      eligible: false,
+      skipped: false,
+      contextPct: 0,
+      lastStepAtMs: 0,
+      ttlMs,
+      expiresAtMs: 0,
+      remainingMs: 0,
+      warnBeforeMs,
+    },
+    subagents: [],
+  };
+}
+
+function pickActiveSession(
+  sessions,
+  {
+    selectedSessionId = '',
+    hostTitle = '',
+    hostThreadId = '',
+    hostUrlThreadId = '',
+    isPendingNewSession = false,
+  } = {}
+) {
   if (selectedSessionId) {
     const exact = sessions.find((s) => s.id === selectedSessionId);
-    if (exact) return exact;
+    if (exact) return { session: exact, pendingNew: false };
   }
 
+  // Isolate newly opened blank Desktop chat instead of bleeding the previous conversation's metrics
+  if (hostUrlThreadId) {
+    const byUrl = sessions.find((s) => s.id === hostUrlThreadId);
+    if (byUrl) {
+      if ((byUrl.parsed?.stepCount || 0) === 0 && !byUrl.isRunning) {
+        return { session: null, pendingNew: true, pendingThreadId: hostUrlThreadId, pendingTitle: byUrl.title };
+      }
+      return { session: byUrl, pendingNew: false };
+    }
+    return { session: null, pendingNew: true, pendingThreadId: hostUrlThreadId, pendingTitle: hostTitle };
+  }
+
+  if (isPendingNewSession) {
+    return { session: null, pendingNew: true, pendingThreadId: '', pendingTitle: hostTitle };
+  }
+
+  const nonEmpty = sessions.filter((s) => s.parsed && s.parsed.stepCount > 0);
+  const pool = nonEmpty.length > 0 ? nonEmpty : sessions;
+  if (pool.length === 0) return { session: null, pendingNew: false };
+
   const cleanTitle = String(hostTitle || '').trim();
-  if (cleanTitle && !['codex', 'chatgpt', '新聊天', 'new chat'].includes(cleanTitle.toLowerCase())) {
+  if (cleanTitle && !isGenericNewChatTitle(cleanTitle)) {
     const nameMatches = sessions.filter(
       (s) => !s.isSubagent && (s.name === cleanTitle || s.title === cleanTitle)
     );
-    if (nameMatches.length === 1) return nameMatches[0];
+    if (nameMatches.length === 1) return { session: nameMatches[0], pendingNew: false };
     if (nameMatches.length > 1) {
       if (hostThreadId) {
         const byId = nameMatches.find((s) => s.id === hostThreadId);
-        if (byId) return byId;
+        if (byId) return { session: byId, pendingNew: false };
       }
-      return nameMatches[0];
+      return { session: nameMatches[0], pendingNew: false };
     }
   }
 
   if (hostThreadId) {
     const byId = sessions.find((s) => s.id === hostThreadId);
-    if (byId) return byId;
+    if (byId) return { session: byId, pendingNew: false };
   }
 
   const primary = pool.find((s) => !s.isSubagent);
-  return primary || pool[0];
+  return { session: primary || pool[0], pendingNew: false };
 }
 
 function sessionPhase(session) {
@@ -461,17 +555,23 @@ export function buildTelemetrySnapshot({
   hostState = null,
   bridgeStatus = null,
   skippedCacheStepTsMs = 0,
+  analyticsCache = null,
+  seq = 0,
 }) {
   const nowMs = Date.now();
   const sessions = scanResult?.sessions || [];
   const modelsCache = scanResult?.modelsCache || new Map();
   const modelFmtOpts = buildModelFmtOpts(settings);
 
-  const active = pickActiveSession(sessions, {
+  const picked = pickActiveSession(sessions, {
     selectedSessionId,
     hostTitle: hostState?.title || '',
     hostThreadId: hostState?.threadId || '',
+    hostUrlThreadId: hostState?.urlThreadId || '',
+    isPendingNewSession: Boolean(hostState?.isPendingNewSession),
   });
+  const active = picked.session;
+  const isPendingNew = Boolean(picked.pendingNew);
 
   const byId = new Map(sessions.map((s) => [s.id, s]));
   const runningSessions = sessions
@@ -519,6 +619,7 @@ export function buildTelemetrySnapshot({
         cwd: active.cwd,
         sourceKind: active.sourceKind,
         sourceLabel: active.sourceLabel,
+        isPendingNew: false,
         isRunning: active.isRunning,
         activePhase: activeParsed?.activePhase || 'idle',
         activeTurnStartedMs: active.activeTurnStartedMs,
@@ -564,7 +665,14 @@ export function buildTelemetrySnapshot({
         promptCacheState,
         subagents,
       }
-    : null;
+    : isPendingNew
+      ? buildPendingNewConversation({
+          threadId: picked.pendingThreadId,
+          title: picked.pendingTitle,
+          nowMs,
+          settings,
+        })
+      : null;
 
   const stepsPayload = buildStepsPayload(active, sessions, {
     pricingCatalog,
@@ -580,16 +688,20 @@ export function buildTelemetrySnapshot({
     modelNaming: settings.modelNaming,
     modelFmtOpts,
     visibleModules: settings.analyticsModules,
+    cache: analyticsCache,
   });
 
   const rawRateLimits = scanResult?.rateLimits || activeParsed?.rateLimits || null;
   const cycleStats = buildCycleStats(sessions, rawRateLimits, nowMs);
-  const rateEstimate = buildQuotaRateEstimate(sessions, rawRateLimits, cycleStats, {
+  const rateEstOpts = {
     pricingCatalog,
     modelsCache,
     modelNaming: settings.modelNaming,
     modelFmtOpts,
-  });
+  };
+  const rateEstimate = analyticsCache && typeof analyticsCache.getQuotaRateEstimate === 'function'
+    ? analyticsCache.getQuotaRateEstimate(sessions, rawRateLimits, cycleStats, rateEstOpts)
+    : buildQuotaRateEstimate(sessions, rawRateLimits, cycleStats, rateEstOpts);
   const pace = {
     primary: buildQuotaPace(rawRateLimits?.primary, nowMs),
     secondary: buildQuotaPace(rawRateLimits?.secondary, nowMs),
@@ -605,10 +717,11 @@ export function buildTelemetrySnapshot({
 
   return {
     version: PLUGIN_VERSION,
+    seq,
     generatedAtMs: nowMs,
     codexHome: scanResult?.codexHome || '',
     selectionMode: selectedSessionId ? 'manual' : 'auto',
-    selectedSessionId: selectedSessionId || active?.id || '',
+    selectedSessionId: selectedSessionId || active?.id || (isPendingNew ? picked.pendingThreadId || '' : ''),
     runningCount: runningSessions.length,
     runningSessions,
     activeConversation,

@@ -7,6 +7,7 @@
 
 import { OVERLAY_GLOBAL_KEY, OVERLAY_RPC_BINDING } from '../shared/constants.mjs';
 import { CdpSession, discoverCandidateCdpPorts, probeCodexCdpTarget } from './cdp-client.mjs';
+import { computeTelemetryDelta } from './telemetry-delta.mjs';
 
 export class CodexWindowBridge {
   constructor({
@@ -25,7 +26,8 @@ export class CodexWindowBridge {
     this.session = null;
     this.targetInfo = null;
     this.injectedVersion = '';
-    this.hostState = { title: '', threadId: '', theme: 'light' };
+    this.lastPushedSnapshot = null;
+    this.hostState = { title: '', threadId: '', urlThreadId: '', isPendingNewSession: false, theme: 'light' };
     this.running = false;
     this.reconnecting = false;
     this.probeTimer = null;
@@ -118,6 +120,7 @@ export class CodexWindowBridge {
             this.session = null;
             this.targetInfo = null;
             this.injectedVersion = '';
+            this.lastPushedSnapshot = null;
             this.#emitStatus();
           }
         },
@@ -159,6 +162,7 @@ export class CodexWindowBridge {
 
     await this.session.evaluate(expr);
     this.injectedVersion = bundle.version;
+    this.lastPushedSnapshot = null;
   }
 
   async disposeOverlayInHost() {
@@ -169,6 +173,7 @@ export class CodexWindowBridge {
         return true;
       })()`);
       this.injectedVersion = '';
+      this.lastPushedSnapshot = null;
     } catch {}
   }
 
@@ -183,32 +188,53 @@ export class CodexWindowBridge {
           const cs = getComputedStyle(document.documentElement).colorScheme || '';
           theme = cs.includes('dark') ? 'dark' : 'light';
         }
-        let threadId = '';
-        try {
-          const raw = localStorage.getItem('codexThreadScroll');
-          if (raw) {
-            const parsed = JSON.parse(raw);
-            const entries = parsed && typeof parsed.entries === 'object' ? parsed.entries : null;
-            if (entries) {
-              let bestAt = 0;
-              for (const [id, info] of Object.entries(entries)) {
-                const at = Number(info?.at || 0);
-                if (at > bestAt) { bestAt = at; threadId = id; }
+        const href = String(location.pathname || '') + String(location.search || '') + String(location.hash || '');
+        const uuidMatch = href.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+        const urlThreadId = uuidMatch ? uuidMatch[1] : '';
+
+        // Detect blank "New chat" screen so stale metrics from the previous conversation do not bleed through
+        const toolbar = document.querySelector('[class*="@container/app-shell-header-toolbar"]');
+        const headerText = String(toolbar?.querySelector('h1, h2, [data-testid*="title"]')?.textContent || '').trim();
+        const effectiveTitle = headerText || title;
+        const lowerTitle = effectiveTitle.toLowerCase();
+        const genericNew = !lowerTitle || ['codex', 'chatgpt', '新聊天', 'new chat', 'new thread', '新对话'].includes(lowerTitle);
+        const isNewRoute = /^\/(?:new|chat)?(?:[?#]|$)/i.test(String(location.pathname || '/'));
+        const mainEl = document.querySelector('main');
+        const hasTurnsDom = Boolean(mainEl && mainEl.querySelector('[data-message-author-role], article, [data-testid*="conversation-turn"], [data-testid*="message"]'));
+        const isPendingNewSession = Boolean(!urlThreadId && ((genericNew && !hasTurnsDom) || (isNewRoute && !hasTurnsDom)));
+
+        let threadId = urlThreadId;
+        if (!threadId && !isPendingNewSession) {
+          try {
+            const raw = localStorage.getItem('codexThreadScroll');
+            if (raw) {
+              const parsed = JSON.parse(raw);
+              const entries = parsed && typeof parsed.entries === 'object' ? parsed.entries : null;
+              if (entries) {
+                let bestAt = 0;
+                for (const [id, info] of Object.entries(entries)) {
+                  const at = Number(info?.at || 0);
+                  if (at > bestAt) { bestAt = at; threadId = id; }
+                }
               }
             }
-          }
-        } catch {}
-        return { title, threadId, theme };
+          } catch {}
+        }
+        return { title: effectiveTitle, threadId, urlThreadId, isPendingNewSession, theme };
       })()`);
 
       if (next && typeof next === 'object') {
         const changed =
           next.title !== this.hostState.title ||
           next.threadId !== this.hostState.threadId ||
+          next.urlThreadId !== this.hostState.urlThreadId ||
+          Boolean(next.isPendingNewSession) !== Boolean(this.hostState.isPendingNewSession) ||
           next.theme !== this.hostState.theme;
         this.hostState = {
           title: String(next.title || ''),
           threadId: String(next.threadId || ''),
+          urlThreadId: String(next.urlThreadId || ''),
+          isPendingNewSession: Boolean(next.isPendingNewSession),
           theme: next.theme === 'dark' ? 'dark' : 'light',
         };
         if (changed && typeof this.onHostStateChange === 'function') {
@@ -221,7 +247,7 @@ export class CodexWindowBridge {
     return this.hostState;
   }
 
-  async pushTelemetry(snapshot) {
+  async pushTelemetry(snapshot, { forceFull = false } = {}) {
     if (!this.session?.connected) return false;
     const settings = this.getSettings();
     if (settings?.mountMode === 'disabled') {
@@ -229,20 +255,45 @@ export class CodexWindowBridge {
       return false;
     }
     try {
-      const payloadJson = JSON.stringify(snapshot);
-      const ok = await this.session.evaluate(`(() => {
-        const ov = window[${JSON.stringify(OVERLAY_GLOBAL_KEY)}];
-        if (!ov || typeof ov.pushTelemetry !== 'function') return false;
-        ov.pushTelemetry(${payloadJson});
+      const delta = !forceFull && this.lastPushedSnapshot
+        ? computeTelemetryDelta(this.lastPushedSnapshot, snapshot, { listPatches: true })
+        : { kind: 'full', seq: snapshot.seq || 0, snapshot };
+
+      if (!delta) return false;
+      if (delta.kind === 'noop') {
+        this.lastPushedSnapshot = snapshot;
         return true;
+      }
+
+      const deltaJson = JSON.stringify(delta);
+      const status = await this.session.evaluate(`(() => {
+        const ov = window[${JSON.stringify(OVERLAY_GLOBAL_KEY)}];
+        if (!ov) return 'missing';
+        if (typeof ov.applyTelemetryDelta === 'function') {
+          return ov.applyTelemetryDelta(${deltaJson}) ? 'ok' : 'resync';
+        }
+        if (typeof ov.pushTelemetry === 'function' && ${delta.kind === 'full' ? 'true' : 'false'}) {
+          ov.pushTelemetry(${delta.kind === 'full' ? JSON.stringify(snapshot) : 'null'});
+          return 'ok';
+        }
+        return 'resync';
       })()`);
-      if (!ok) {
+
+      if (status === 'missing') {
         await this.#injectBundle();
+        const fullJson = JSON.stringify(snapshot);
         await this.session.evaluate(`(() => {
-          window[${JSON.stringify(OVERLAY_GLOBAL_KEY)}]?.pushTelemetry?.(${payloadJson});
+          window[${JSON.stringify(OVERLAY_GLOBAL_KEY)}]?.pushTelemetry?.(${fullJson});
+          return true;
+        })()`);
+      } else if (status === 'resync') {
+        const fullJson = JSON.stringify(snapshot);
+        await this.session.evaluate(`(() => {
+          window[${JSON.stringify(OVERLAY_GLOBAL_KEY)}]?.pushTelemetry?.(${fullJson});
           return true;
         })()`);
       }
+      this.lastPushedSnapshot = snapshot;
       return true;
     } catch {
       return false;

@@ -19,7 +19,7 @@
   const RING_R = 5.2;
   const RING_C = +(2 * Math.PI * RING_R).toFixed(2);
 
-  const boot = window.__CODEX_USAGE_MONITOR_BOOT__ || { mode: 'web', bundleVersion: '1.5.0' };
+  const boot = window.__CODEX_USAGE_MONITOR_BOOT__ || { mode: 'web', bundleVersion: '1.5.1' };
   const isCdpMode = boot.mode === 'cdp';
 
   if (isCdpMode && window[OVERLAY_KEY] && typeof window[OVERLAY_KEY].dispose === 'function') {
@@ -474,6 +474,7 @@
     suppressNextClick: false,
     lastCapsuleHtml: '',
     lastComposerHtml: '',
+    lastPanelRenderSig: '',
     capsulePress: null,
     lastPortalMode: '',
     lastPortalInnerHtml: '',
@@ -958,7 +959,9 @@
 
     const phaseChip = conv.isRunning
       ? '<span class="cx-badge is-ok">' + esc(phaseLabel(conv.activePhase)) + '</span>'
-      : '';
+      : conv.isPendingNew
+        ? '<span class="cx-badge">新会话</span>'
+        : '';
 
     return (
       '<div class="cx-hover-card">' +
@@ -1405,7 +1408,12 @@
         )).join('') + '</div>'
       : '<div class="cx-card-sub">当前无运行中会话 · 最近会话更新于 ' + esc(conv ? fmtTimeHms(conv.updatedAtMs) : '--') + '</div>';
 
+    const pendingHintHtml = conv && conv.isPendingNew
+      ? '<div class="cx-card" style="padding:8px 11px"><div class="cx-row-between"><span class="cx-card-title">空白新会话（已隔离旧会话指标）</span><span class="cx-badge is-accent">等待首条消息</span></div></div>'
+      : '';
+
     return (
+      pendingHintHtml +
       cacheBannerHtml +
       '<div class="cx-kpi-matrix' + colsCls + '">' + kpiHtml + '</div>' +
       '<div class="cx-card">' +
@@ -1503,23 +1511,37 @@
     );
   }
 
+  const renderMemo = {
+    heatmap: { key: '', html: '' },
+    monthly: { key: '', html: '' },
+    radar: { key: '', html: '' },
+  };
+
   function buildHeatmapHtml(heatmap, settings) {
     if (!Array.isArray(heatmap) || heatmap.length === 0) return '<div class="cx-empty">暂无日历热力数据</div>';
+    const last = heatmap[heatmap.length - 1];
+    const mKey = heatmap.length + ':' + (last ? last.key + ':' + last.totalTokens + ':' + last.steps : '') + ':' + (settings.currency || 'USD') + ':' + (settings.tokenUnitMode || 'si');
+    if (renderMemo.heatmap.key === mKey) return renderMemo.heatmap.html;
     const cells = heatmap.map((c) => {
-      const tip = c.key + ': ' + fmtTokens(c.totalTokens) + ' Token · ' + fmtCost(c.costUsd, settings) + ' (' + c.steps + ' 步)';
+      const tip = c.key + ': ' + fmtTokens(c.totalTokens, settings) + ' Token · ' + fmtCost(c.costUsd, settings) + ' (' + c.steps + ' 步)';
       return '<div class="cx-hm-cell lv-' + c.level + '" title="' + esc(tip) + '"></div>';
     }).join('');
-    return (
+    const html = (
       '<div class="cx-heatmap-grid">' + cells + '</div>' +
       '<div class="cx-row-between" style="font-size:10.5px;color:var(--text-muted)">' +
       '<span>近 14 周每日消耗强度</span>' +
       '<span class="cx-row">少 <span class="cx-swatch" style="background:var(--hm-0)"></span><span class="cx-swatch" style="background:var(--hm-1)"></span><span class="cx-swatch" style="background:var(--hm-2)"></span><span class="cx-swatch" style="background:var(--hm-3)"></span><span class="cx-swatch" style="background:var(--hm-4)"></span> 多</span>' +
       '</div>'
     );
+    renderMemo.heatmap = { key: mKey, html };
+    return html;
   }
 
   function buildMonthlyStackedSvg(monthly, settings) {
     if (!Array.isArray(monthly) || monthly.length === 0) return '';
+    const last = monthly[monthly.length - 1];
+    const mKey = monthly.length + ':' + (last ? last.key + ':' + last.totalTokens + ':' + last.steps : '') + ':' + (settings.currency || 'USD') + ':' + (settings.tokenUnitMode || 'si');
+    if (renderMemo.monthly.key === mKey) return renderMemo.monthly.html;
     const maxTok = Math.max(1, ...monthly.map((m) => m.totalTokens));
     const W = 480, H = 112, padB = 20, padT = 8;
     const plotH = H - padB - padT;
@@ -1544,7 +1566,7 @@
         curY -= h;
         return '<rect x="' + x.toFixed(1) + '" y="' + curY.toFixed(1) + '" width="' + barW + '" height="' + Math.max(1, h).toFixed(1) + '" fill="' + p.c + '" rx="1.5" />';
       }).join('');
-      const tip = m.key + ': ' + fmtTokens(m.totalTokens) + ' Token · ' + fmtCost(m.costUsd, settings) + ' (' + m.steps + ' 步)';
+      const tip = m.key + ': ' + fmtTokens(m.totalTokens, settings) + ' Token · ' + fmtCost(m.costUsd, settings) + ' (' + m.steps + ' 步)';
       return (
         '<g><title>' + esc(tip) + '</title>' +
         '<rect x="' + x.toFixed(1) + '" y="' + padT + '" width="' + barW + '" height="' + plotH + '" fill="var(--surface-track)" opacity="0.35" rx="3" />' +
@@ -1554,13 +1576,17 @@
       );
     }).join('');
 
-    return '<svg class="cx-chart-svg" style="height:112px" viewBox="0 0 ' + W + ' ' + H + '">' + bars + '</svg>';
+    const html = '<svg class="cx-chart-svg" style="height:112px" viewBox="0 0 ' + W + ' ' + H + '">' + bars + '</svg>';
+    renderMemo.monthly = { key: mKey, html };
+    return html;
   }
 
   function buildCongestionRadarHtml(radar) {
     if (!radar || !Array.isArray(radar.models) || radar.models.length === 0) {
       return '<div class="cx-empty" style="padding:10px 6px">样本不足（单个模型需至少 2 步有效首字延迟样本后生成 24 小时拥堵雷达）</div>';
     }
+    const rKey = radar.models.map((m) => m.id + ':' + m.sampleCount + ':' + m.baselineTtftMs).join('|') + ':' + radar.peakHour + ':' + radar.quietHour;
+    if (renderMemo.radar.key === rKey) return renderMemo.radar.html;
     const pad2 = (h) => String(h).padStart(2, '0');
     const rows = radar.models.map((m) => {
       const cells = (m.cells || []).map((c) => {
@@ -1581,7 +1607,7 @@
     }).join('');
     const peakStr = radar.peakHour != null ? pad2(radar.peakHour) + ':00' : '--';
     const quietStr = radar.quietHour != null ? pad2(radar.quietHour) + ':00' : '--';
-    return (
+    const html = (
       '<div class="cx-radar-list">' + rows + '</div>' +
       '<div class="cx-radar-axis"><span>00</span><span>06</span><span>12</span><span>18</span><span>23</span></div>' +
       '<div class="cx-row-between" style="font-size:10.5px;color:var(--text-muted)">' +
@@ -1589,6 +1615,8 @@
       '<span class="cx-row">闲 <span class="cx-swatch" style="background:var(--hm-0)"></span><span class="cx-swatch" style="background:color-mix(in srgb,var(--metric-ok) 62%,var(--surface-card))"></span><span class="cx-swatch" style="background:color-mix(in srgb,var(--metric-fast) 70%,var(--surface-card))"></span><span class="cx-swatch" style="background:color-mix(in srgb,var(--metric-warn) 82%,var(--surface-card))"></span><span class="cx-swatch" style="background:var(--metric-danger)"></span> 拥堵</span>' +
       '</div>'
     );
+    renderMemo.radar = { key: rKey, html };
+    return html;
   }
 
   // ==================== Shareable Usage / Session Card Generator ====================
@@ -2661,6 +2689,14 @@
   }
 
   function findCodexComposerAnchor() {
+    // Codex can mount the visible composer outside the first main element.
+    const composers = document.querySelectorAll('[class*="ComposerLayoutRoot-"]');
+    for (const composer of composers) {
+      const input = composer.querySelector('textarea, [contenteditable="true"][role="textbox"]');
+      if (input?.getBoundingClientRect().width > 0 && composer.parentElement) {
+        return { parent: composer.parentElement, before: composer };
+      }
+    }
     const main = document.querySelector('main') || document.body;
     const forms = Array.from(main.querySelectorAll('form'));
     for (const f of forms) {
@@ -3612,12 +3648,80 @@
     syncCapsuleOpenClasses();
   }
 
+  function computePanelRenderSig(telemetry) {
+    if (!telemetry) return '';
+    const c = telemetry.activeConversation;
+    const rl = telemetry.rateLimits;
+    const an = telemetry.analytics;
+    const st = telemetry.steps;
+    const common = [
+      state.activeTab,
+      state.ftsOpen ? 1 : 0,
+      telemetry.selectionMode,
+      telemetry.selectedSessionId,
+      c ? c.id + ':' + (c.isPendingNew ? 1 : 0) + ':' + c.modelLabel : 'none',
+      (telemetry.recentSessions || []).length,
+      JSON.stringify(telemetry.settings || {}),
+    ].join('|');
+    if (state.activeTab === 'overview') {
+      return common + '|ov:' + [
+        state.ctxAgentId,
+        state.ratePopOpen ? 1 : 0,
+        c ? [c.stepCount, c.latestTps, c.latestTtftMs, c.totalCostUsd, c.context?.usedTokens, c.activePhase, c.updatedAtMs, c.promptCacheState?.status, c.promptCacheState?.skipped].join(',') : '',
+        rl ? [rl.primary?.usedPercent, rl.secondary?.usedPercent, rl.cycleStats?.primary5h?.steps, rl.rateEstimate?.models?.length].join(',') : '',
+        telemetry.runningCount,
+        (telemetry.runningSessions || []).map((r) => r.id + ':' + Math.floor((r.elapsedMs || 0) / 1000)).join(','),
+      ].join('|');
+    }
+    if (state.activeTab === 'analytics') {
+      return common + '|an:' + [
+        state.analyticsChartMode,
+        state.analyticsMetric,
+        state.rankMode,
+        state.modelsExpanded ? 1 : 0,
+        state.hoverChartIdx,
+        an ? [an.range, an.summary?.stepCount, an.summary?.totalTokens, an.summary?.costUsd, an.congestionRadar?.models?.length].join(',') : '',
+      ].join('|');
+    }
+    if (state.activeTab === 'steps') {
+      return common + '|st:' + [
+        state.stepsSubView,
+        state.stepsFilter,
+        state.stepsSortKey,
+        state.stepsSortDir,
+        state.sessionChartMetric,
+        state.stepsSearch,
+        state.expandedTurns.size,
+        st ? [st.totalStepCount, st.totalTurnCount, st.cacheAnomalySummary?.totalCount, st.items?.[0]?.timestampMs].join(',') : '',
+      ].join('|');
+    }
+    return common + '|cfg:' + [state.slotEditorZone, telemetry.bridgeStatus?.connected ? 1 : 0, telemetry.bridgeStatus?.port || 0].join(',');
+  }
+
   function renderPanelContent(forceRender, preserveInputFocus) {
     const root = isCdpMode ? portalShadow : webRoot;
     if (!root) return;
     if (!forceRender) {
       const activeEl = root.activeElement;
       if (activeEl && (activeEl.tagName === 'SELECT' || activeEl.tagName === 'INPUT')) return;
+      const sig = computePanelRenderSig(state.telemetry);
+      if (sig && sig === state.lastPanelRenderSig) {
+        // Still keep standalone web topbar capsule fresh if needed
+        if (!isCdpMode && webRoot) {
+          const webCap = webRoot.querySelector('.cx-web-capsule-preview');
+          if (webCap) {
+            const capHtml = buildCapsuleInnerHtml(state.telemetry, { draggable: false, forceAll: true });
+            if (capHtml !== state.lastCapsuleHtml) {
+              state.lastCapsuleHtml = capHtml;
+              webCap.innerHTML = capHtml;
+            }
+          }
+        }
+        return;
+      }
+      state.lastPanelRenderSig = sig;
+    } else {
+      state.lastPanelRenderSig = computePanelRenderSig(state.telemetry);
     }
 
     const stage = root.querySelector('[data-stage]');
@@ -3647,7 +3751,13 @@
     } else if (webRoot) {
       const frame = webRoot.querySelector('.cx-web-frame');
       const webCap = webRoot.querySelector('.cx-web-capsule-preview');
-      if (webCap) webCap.innerHTML = buildCapsuleInnerHtml(state.telemetry, { draggable: false, forceAll: true });
+      if (webCap) {
+        const capHtml = buildCapsuleInnerHtml(state.telemetry, { draggable: false, forceAll: true });
+        if (forceRender || capHtml !== state.lastCapsuleHtml) {
+          state.lastCapsuleHtml = capHtml;
+          webCap.innerHTML = capHtml;
+        }
+      }
       if (!frame) return;
       if (preserveInputFocus && state.activeTab === 'steps' && patchStepsListInPlace(frame)) return;
       frame.innerHTML = buildPanelAppHtml(state.telemetry);
@@ -3683,6 +3793,7 @@
         pop = layer.querySelector('.cx-panel-popover');
         state.lastPortalMode = 'panel';
         state.lastPortalInnerHtml = '';
+        state.lastPanelRenderSig = computePanelRenderSig(state.telemetry);
         pop.innerHTML = buildPanelAppHtml(state.telemetry);
       } else {
         renderPanelContent(false);
@@ -3742,6 +3853,51 @@
     }
     syncEdgeGlowAndOsNotify();
     renderToast();
+  }
+
+  function applyListPatchLocal(prevList, patch) {
+    if (!patch || patch.mode === 'unchanged') return prevList || [];
+    if (patch.mode !== 'prepend') return patch.items || prevList || [];
+    const base = Array.isArray(prevList) ? prevList : [];
+    const tail = base.slice(patch.replaceHeadCount || 0);
+    const merged = [...(patch.items || []), ...tail];
+    return patch.maxItems > 0 && merged.length > patch.maxItems ? merged.slice(0, patch.maxItems) : merged;
+  }
+
+  function applyTelemetryDelta(delta) {
+    if (!delta) return false;
+    if (delta.kind === 'full') {
+      pushTelemetry(delta.snapshot);
+      return true;
+    }
+    const base = state.telemetry;
+    if (!base || base.seq !== delta.baseSeq) return false;
+    if (delta.kind === 'noop') {
+      state.telemetry = { ...base, seq: delta.seq, generatedAtMs: delta.generatedAtMs ?? base.generatedAtMs };
+      return true;
+    }
+    const p = delta.patch || {};
+    const next = { ...base, seq: delta.seq };
+    for (const k of Object.keys(p)) {
+      if (k === 'stepsPatch') continue;
+      next[k] = p[k];
+    }
+    if (p.stepsPatch && base.steps) {
+      const sp = p.stepsPatch;
+      next.steps = {
+        ...base.steps,
+        totalStepCount: sp.totalStepCount,
+        totalTurnCount: sp.totalTurnCount,
+        quickFilterCounts: sp.quickFilterCounts,
+        cacheAnomalySummary: sp.cacheAnomalySummary,
+        trendSeries: sp.trendSeries,
+        byModel: sp.byModel,
+        items: applyListPatchLocal(base.steps.items, sp.itemsPatch),
+        turns: applyListPatchLocal(base.steps.turns, sp.turnsPatch),
+      };
+    }
+    pushTelemetry(next);
+    return true;
   }
 
   function pushTelemetry(snapshot) {
@@ -4081,6 +4237,14 @@
       sseSource.addEventListener('telemetry', (ev) => {
         try { pushTelemetry(JSON.parse(ev.data)); } catch {}
       });
+      sseSource.addEventListener('telemetry_delta', (ev) => {
+        try {
+          const ok = applyTelemetryDelta(JSON.parse(ev.data));
+          if (!ok) {
+            fetch('/api/telemetry').then((r) => r.json()).then((snap) => pushTelemetry(snap)).catch(() => {});
+          }
+        } catch {}
+      });
     } catch {}
   }
 
@@ -4112,8 +4276,9 @@
   }
 
   window[OVERLAY_KEY] = {
-    version: boot.bundleVersion || '1.5.0',
+    version: boot.bundleVersion || '1.5.1',
     pushTelemetry,
+    applyTelemetryDelta,
     resolveRpc,
     dispose,
   };

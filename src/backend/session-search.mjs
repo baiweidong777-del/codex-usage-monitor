@@ -36,7 +36,19 @@ export class SessionSearchIndex {
     this.dbPath = inMemory || !dataDir ? ':memory:' : join(dataDir, 'session-search.sqlite');
     this.db = null;
     this.lastSyncSig = '';
+    this.generation = 0;
+    this.pendingSessions = null;
     this.#open();
+  }
+
+  clear() {
+    this.generation += 1;
+    this.lastSyncSig = '';
+    this.pendingSessions = null;
+    if (!this.db) return;
+    try {
+      this.db.exec('DELETE FROM sessions_meta; DELETE FROM sessions_fts;');
+    } catch {}
   }
 
   #open() {
@@ -77,14 +89,16 @@ export class SessionSearchIndex {
     }
   }
 
-  sync(sessions = []) {
-    if (!this.db || !Array.isArray(sessions)) return;
+  sync(sessions = [], { maxBatch = 40 } = {}) {
+    if (!this.db || !Array.isArray(sessions)) return { dirty: 0, remaining: 0 };
+    const gen = this.generation;
     const quickSig = sessions
       .slice(0, 120)
       .map((s) => `${s.id}:${s.updatedAtMs || 0}:${s.parsed?.stepCount || 0}`)
       .join('|');
-    if (quickSig === this.lastSyncSig) return;
-    this.lastSyncSig = quickSig;
+    if (quickSig === this.lastSyncSig && !this.pendingSessions) {
+      return { dirty: 0, remaining: 0 };
+    }
 
     const existingRows = this.db.prepare('SELECT session_id, sig FROM sessions_meta').all();
     const existing = new Map(existingRows.map((r) => [r.session_id, r.sig]));
@@ -105,10 +119,16 @@ export class SessionSearchIndex {
     );
     const delMeta = this.db.prepare('DELETE FROM sessions_meta WHERE session_id = ?');
 
+    const limit = maxBatch > 0 ? Math.max(1, Number(maxBatch)) : Infinity;
     let dirty = 0;
+    let remaining = 0;
     this.db.exec('BEGIN');
     try {
       for (const s of sessions) {
+        if (this.generation !== gen) {
+          this.db.exec('ROLLBACK');
+          return { dirty: 0, remaining: 0, cancelled: true };
+        }
         if (!s || !s.id || s.isSubagent) continue;
         activeIds.add(s.id);
         const stepCount = s.parsed?.stepCount || 0;
@@ -116,6 +136,11 @@ export class SessionSearchIndex {
         const costUsd = Number(s.parsed?.totalCostUsd || 0);
         const sig = `${s.updatedAtMs || 0}:${stepCount}:${totalTokens}`;
         if (existing.get(s.id) === sig) continue;
+
+        if (dirty >= limit) {
+          remaining += 1;
+          continue;
+        }
 
         const promptSet = new Set();
         const steps = s.parsed?.steps || [];
@@ -148,11 +173,13 @@ export class SessionSearchIndex {
         dirty += 1;
       }
 
-      for (const oldId of existing.keys()) {
-        if (!activeIds.has(oldId)) {
-          delMeta.run(oldId);
-          delFts.run(oldId);
-          dirty += 1;
+      if (remaining === 0) {
+        for (const oldId of existing.keys()) {
+          if (!activeIds.has(oldId)) {
+            delMeta.run(oldId);
+            delFts.run(oldId);
+            dirty += 1;
+          }
         }
       }
       this.db.exec('COMMIT');
@@ -161,11 +188,22 @@ export class SessionSearchIndex {
         this.db.exec('ROLLBACK');
       } catch {}
     }
-    return dirty;
+
+    if (remaining > 0) {
+      this.pendingSessions = sessions;
+      this.lastSyncSig = '';
+    } else {
+      this.pendingSessions = null;
+      this.lastSyncSig = quickSig;
+    }
+    return { dirty, remaining };
   }
 
   search(query, { limit = 25 } = {}) {
     if (!this.db) return [];
+    if (this.pendingSessions) {
+      this.sync(this.pendingSessions, { maxBatch: 0 });
+    }
     const q = String(query || '').trim();
     const maxRows = Math.min(60, Math.max(1, Number(limit) || 25));
     if (!q) {

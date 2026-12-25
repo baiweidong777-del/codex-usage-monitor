@@ -5,6 +5,7 @@
 
 import http from 'node:http';
 import { DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT } from '../shared/constants.mjs';
+import { computeTelemetryDelta } from './telemetry-delta.mjs';
 
 function sendJson(res, status, data) {
   const body = JSON.stringify(data);
@@ -77,8 +78,18 @@ export class MonitorHttpServer {
     this.getTelemetry = getTelemetry;
     this.onAction = onAction;
     this.server = null;
-    this.sseClients = new Set();
+    this.sseClients = new Set(); // Set<{ res, lastSnap }>
+    this.snapshotHistory = new Map(); // seq -> snapshot (bounded ring for displayDelta=1 HTTP polling)
     this.boundPort = 0;
+  }
+
+  #rememberSnapshot(snap) {
+    if (!snap || typeof snap.seq !== 'number') return;
+    this.snapshotHistory.set(snap.seq, snap);
+    while (this.snapshotHistory.size > 6) {
+      const oldest = this.snapshotHistory.keys().next().value;
+      this.snapshotHistory.delete(oldest);
+    }
   }
 
   start() {
@@ -107,11 +118,22 @@ export class MonitorHttpServer {
   }
 
   broadcastTelemetry(snapshot) {
+    this.#rememberSnapshot(snapshot);
     if (this.sseClients.size === 0) return;
-    const msg = `event: telemetry\ndata: ${JSON.stringify(snapshot)}\n\n`;
     for (const client of this.sseClients) {
       try {
-        client.write(msg);
+        const delta = client.lastSnap
+          ? computeTelemetryDelta(client.lastSnap, snapshot, { listPatches: true })
+          : null;
+        if (delta && delta.kind === 'noop') {
+          client.lastSnap = snapshot;
+          continue;
+        }
+        const msg = delta && delta.kind === 'delta'
+          ? `event: telemetry_delta\ndata: ${JSON.stringify(delta)}\n\n`
+          : `event: telemetry\ndata: ${JSON.stringify(snapshot)}\n\n`;
+        client.res.write(msg);
+        client.lastSnap = snapshot;
       } catch {
         this.sseClients.delete(client);
       }
@@ -120,7 +142,7 @@ export class MonitorHttpServer {
 
   async stop() {
     for (const client of this.sseClients) {
-      try { client.end(); } catch {}
+      try { client.res.end(); } catch {}
     }
     this.sseClients.clear();
     if (!this.server) return;
@@ -151,10 +173,25 @@ export class MonitorHttpServer {
 
     if (req.method === 'GET' && pathname === '/api/telemetry') {
       const range = url.searchParams.get('range') || undefined;
-      const sessionId = url.searchParams.get('session') ?? undefined;
+      const sessionId = url.searchParams.get('session') ?? url.searchParams.get('sessionId') ?? undefined;
       if (range) await this.onAction('setAnalyticsRange', { range });
       if (sessionId !== undefined) await this.onAction('selectSession', { sessionId });
       const snap = await this.getTelemetry({ forceRefresh: url.searchParams.get('refresh') === '1' });
+      this.#rememberSnapshot(snap);
+
+      const wantDelta = url.searchParams.get('displayDelta') === '1';
+      const wantPatches = url.searchParams.get('listPatches') !== '0';
+      const sinceSeq = Number(url.searchParams.get('sinceSeq') || 0);
+      if (wantDelta && sinceSeq > 0) {
+        const base = this.snapshotHistory.get(sinceSeq);
+        if (base) {
+          const delta = computeTelemetryDelta(base, snap, { listPatches: wantPatches });
+          sendJson(res, 200, delta);
+          return;
+        }
+        sendJson(res, 200, { kind: 'full', seq: snap.seq || 0, snapshot: snap });
+        return;
+      }
       sendJson(res, 200, snap);
       return;
     }
@@ -166,11 +203,13 @@ export class MonitorHttpServer {
         Connection: 'keep-alive',
       });
       res.write(': connected\n\n');
-      this.sseClients.add(res);
-      req.on('close', () => {
-        this.sseClients.delete(res);
-      });
       const snap = await this.getTelemetry();
+      this.#rememberSnapshot(snap);
+      const client = { res, lastSnap: snap };
+      this.sseClients.add(client);
+      req.on('close', () => {
+        this.sseClients.delete(client);
+      });
       res.write(`event: telemetry\ndata: ${JSON.stringify(snap)}\n\n`);
       return;
     }

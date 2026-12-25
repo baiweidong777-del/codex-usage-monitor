@@ -330,6 +330,6 @@ test('v1.5.0 zero-daemon CLI cli-usage.mjs outputs JSON cleanly without daemon',
     { encoding: 'utf8' }
   );
   const parsed = JSON.parse(out);
-  assert.equal(parsed.version, '1.5.0');
+  assert.equal(parsed.version, '1.5.1');
   assert.ok(parsed.analytics && parsed.rateLimits);
 });

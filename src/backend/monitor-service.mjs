@@ -4,6 +4,7 @@
  */
 
 import { BUILTIN_LAYOUT_PRESETS, DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, PLUGIN_VERSION } from '../shared/constants.mjs';
+import { AnalyticsCache } from './analytics.mjs';
 import { resolveCodexHome } from './codex-paths.mjs';
 import { CodexScanner } from './codex-scanner.mjs';
 import { resolveDataDir, SettingsStore } from './config.mjs';
@@ -55,6 +56,8 @@ export class CodexMonitorService {
     this.analyticsRange = '7d';
     this.latestSnapshot = null;
     this.lastScanResult = null;
+    this.snapshotSeq = 0;
+    this.analyticsCache = new AnalyticsCache();
     this.skippedCacheStepTsMs = 0;
     this.searchIndex = new SessionSearchIndex({ dataDir });
     this.lastPushedSig = '';
@@ -185,6 +188,7 @@ export class CodexMonitorService {
       mode: snap?.selectionMode,
       run: snap?.runningCount,
       id: c?.id,
+      pend: Boolean(c?.isPendingNew),
       steps: c?.stepCount,
       upd: c?.updatedAtMs,
       phase: c?.activePhase,
@@ -207,8 +211,9 @@ export class CodexMonitorService {
     const scanResult = this.scanner.scan({ maxHistoryRollouts });
     this.lastScanResult = scanResult;
     try {
-      this.searchIndex?.sync(scanResult.sessions);
+      this.searchIndex?.sync(scanResult.sessions, { maxBatch: 40 });
     } catch {}
+    this.snapshotSeq += 1;
     const snapshot = buildTelemetrySnapshot({
       scanResult,
       pricingCatalog: this.pricingCatalog,
@@ -218,6 +223,8 @@ export class CodexMonitorService {
       hostState: this.bridge.hostState,
       bridgeStatus: this.bridge.getStatus(),
       skippedCacheStepTsMs: this.skippedCacheStepTsMs,
+      analyticsCache: this.analyticsCache,
+      seq: this.snapshotSeq,
     });
     this.latestSnapshot = snapshot;
 
